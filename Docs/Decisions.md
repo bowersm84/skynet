@@ -5308,3 +5308,8 @@ Findings on TEST (CC, 2026-11-10): manage-users v26 — the email invite now set
 ### D-LABEL-19 — label_stations: explicit deny-all policy
 - **Decision:** `label_stations` (token hashes) gets an explicit deny-all policy, as the PIN tables do. It is not added to the RLS guardrail's service-role-only allowlist.
 - **Why:** Batch 0 audit: an allowlist entry fails the security check on every pull request from a branch that lacks it, once the table exists on TEST.
+
+### D-SHORT-08 — Re-queue on a stock WO with no assembly line (2026-12-03; amends D-S8-10)
+**What:** Resolve Shortfall → Re-queue no longer requires a `work_order_assemblies` row. When the WO has none and the shorting job carries none, the new RQ job is created with `work_order_assembly_id` NULL, anchored to the work order alone like the job it replaces. Assembly WOs keep the WOA anchor; the new job's component, documents and routing still come from the shorting job's component (D-S8-10, D-S8-11).
+**Why:** Stock work orders for a single manufactured part are created without a WOA line (56 open on PROD, Dec 3), so every stock re-queue failed with "No work_order_assembly found for this WO." First seen on J-000431 (SK244-42, WO-2611-0017, 4,167 of 10,000).
+**Files:** src/components/AllocationResolutionModal.jsx; Docs/Decisions.md.

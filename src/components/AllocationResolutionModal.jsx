@@ -246,11 +246,12 @@ export default function AllocationResolutionModal({
           throw new Error('Cannot determine component for new re-queue job: source job has no component.')
         }
 
-        // WOA is still the structural anchor for work_order_assembly_id.
-        // Nothing in this path reads CO allocations, so re-queue works on a
-        // WO with zero allocation rows (plan-only / stock builds). The one
-        // hard dependency is the WOA row; fall back to the shorting job's own
-        // anchor before failing.
+        // WOA is the structural anchor for work_order_assembly_id when the WO
+        // has one. Nothing in this path reads CO allocations, so re-queue works
+        // on a WO with zero allocation rows (plan-only / stock builds).
+        // D-SHORT-08: a stock WO for a single manufactured part has no WOA line
+        // and its jobs carry none, so the new job is anchored to the WO alone,
+        // like the job it replaces.
         const { data: woaRows, error: woaErr } = await supabase
           .from('work_order_assemblies')
           .select('id')
@@ -259,7 +260,6 @@ export default function AllocationResolutionModal({
           .limit(1)
         if (woaErr) throw woaErr
         const workOrderAssemblyId = woaRows?.[0]?.id ?? job?.work_order_assembly_id ?? null
-        if (!workOrderAssemblyId) throw new Error('No work_order_assembly found for this WO.')
 
         const { data: woRow, error: woRowErr } = await supabase
           .from('work_orders')

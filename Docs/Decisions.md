@@ -5297,3 +5297,97 @@ Not in this batch: making the lead tick which sign-offs must be redone (the revi
 
 ### D-ASM-64 — A finished lot that already exists is posted into
 Found on TEST on November 25, 2026: AB-00025 and AB-00026 were refused by bridge 1.13 because finished lot 80005 was already on hand from AB-00024. The refusal came from a rule in the D-ASM-61 prompt (a finished lot is received once), and the rule was wrong. SkyNet numbers a finished lot by its combination of component lots (assembly_lot_index), so every build made from the same component lots carries the same finished lot, and receiving a lot more than once is normal. The handler no longer refuses it. It records the lot's quantity at the destination before the fulfill and checks afterwards that the lot holds at least the quantity produced; it does not halt on an exact before-plus-produced match, because live stock can move in the same seconds. An MO that is already Fulfilled with the lot on hand is still reported as done. Proven in the sandbox before use: SBX-D2A-4 posted 2 into SBX-82001, which already held 3. The read-back in SkyNet is unchanged: it already treats a lot SkyNet gave to another build of the same part as expected. (Matt/Claude/CC, 2026-11-25)
+
+---
+
+## Label Printing (D-LABEL) — November 30, 2026
+
+### D-LABEL-01 — SkyNet replaces Label Connector and QuickBooks Desktop for product labels
+- **Decision:** Product labels print from SkyNet. Product data comes from Fishbowl through the bridge. Label Connector (Accuware) and the QuickBooks Desktop company file kept only for it are retired after a two-week parallel run.
+- **Why:** The QuickBooks Desktop item list is a second database updated by hand for every new product, and the label service is a monthly cost.
+
+### D-LABEL-02 — Printers stay on USB; a print helper on each warehouse PC
+- **Decision:** The Zebra GC420t (DESKTOP-KVRRP69) and ZD220 (WAREHOUSELEADER) stay on USB. A helper on each PC claims SkyNet's jobs and writes them to the local Windows print queue (winspool, RAW for v3 drivers, XPS_PASS for v4).
+- **Why:** Neither printer has a network cable. Raw ZPL through the Windows queue printed on both printers on Nov 30, with Label Connector unaffected.
+
+### D-LABEL-03 — Render once; the preview is the print
+- **Decision:** The whole label is rendered as one 1-bit bitmap at the printer's dots (812 × 305) and sent as a single ZPL `^GF` graphic. The preview shows the same bitmap.
+- **Why:** What the user sees is exactly what prints, dot for dot. Text never travels as ZPL fields, so description characters cannot break the format.
+
+### D-LABEL-04 — Template product_4x1_5 v1
+- **Decision:** 4.00 × 1.50 in, 203 dpi. The layout, fonts and fit rules are in the implementation plan §6. The logo is the black version from `Skybolt Logo_Black_top.ai`, delivered as `Docs/labels/label_logo_452x93.png`.
+- **Why:** It matches today's label positions to within a couple of dots, and the logo prints whole, unlike Label Connector's.
+
+### D-LABEL-05 — Second line = ALT1 / ALT2
+- **Decision:** The second line prints Fishbowl product custom fields ALT1 and ALT2 as `ALT1 / ALT2`. If only one has a value it prints alone; if neither, the line is blank.
+- **Why:** Matt, Nov 30. QuickBooks' single ALT field chose per item (SK40S5-2S printed its LISI number, SK26S8-5 its Arconic number). Printing both removes the per-item choice.
+
+### D-LABEL-06 — Fishbowl Details text is not used
+- **Decision:** The label does not read the product's Details text.
+- **Why:** Matt, Nov 30.
+
+### D-LABEL-07 — Users see exactly what will print before printing
+- **Decision:** The kiosk shows a live preview of the exact label, second line included, with warnings. Printing is blocked when the description needs more than two lines, or when the lot's barcode cannot fit at 2-dot bars (max 268 dots).
+- **Why:** Matt, Nov 30.
+
+### D-LABEL-08 — Barcode = Code 128 of the lot
+- **Decision:** Code 128 (subsets B and C), 2-dot modules, 100 dots tall, at x 524, y 58. A lot whose barcode exceeds 268 dots is blocked.
+- **Why:** Same symbology and content as today's label. Three on-hand lot numbers on Nov 30 cannot fit: `51493 - Not plated`, `303PASSIVATED`, `----------`.
+
+### D-LABEL-09 — Per-printer nudge and darkness
+- **Decision:** Each printer has offset_x / offset_y (dots) and a darkness adjustment, set once from an alignment test print.
+- **Why:** On Nov 30 the GC420t printed within about 4 dots, the ZD220 about 15 dots left and 10 dots high.
+
+### D-LABEL-10 — Every print is logged; reprint is exact
+- **Decision:** Every job records who printed it, when, printer, product, second line, description, lot, quantity on label, copies, template version and the SHA-256 of the payload. Reprint resends the stored label exactly. Claimed jobs are never reprinted automatically.
+- **Why:** AS9100 traceability for product identification.
+
+### D-LABEL-11 — No AI in the label path; template sign-off
+- **Decision:** Labels are built only from database fields through the fixed template. Template v1 needs Matt's sign-off (`label_template_approvals`) before PROD printing.
+- **Why:** Org rules: nothing AI-generated goes into a delivered product, and work product is a draft until a person approves it.
+
+### D-LABEL-12 — Label Printer Kiosk
+- **Decision:** Users print from a narrow kiosk window (about 460 px wide) docked at the right edge of the screen, beside Fishbowl. It opens from a desktop shortcut in Chrome app mode with `?station=<PC>`. Sign-in is by kiosk PIN for `label_printer` and admins, with a 15-minute idle sign-out.
+- **Why:** Matt, Nov 30: they work in Fishbowl and print labels side by side.
+
+### D-LABEL-13 — Nothing on the Mainframe
+- **Decision:** No Labels page or toolbar item in the main app. The kiosk holds printing, recent prints with reprint, and admin-only printer settings.
+- **Why:** Matt, Nov 30.
+
+### D-LABEL-14 — Helper, auth, font, data freshness, bridge release
+- **Decision:**
+  - The print helper is a Windows PowerShell 5.1 service run by NSSM.
+  - It authenticates with a per-PC station token, stored hashed, through the `label-station` Edge Function.
+  - Text prints in Arial, with Arimo as the fallback.
+  - The bridge reads changed products every 5 minutes on `dateLastModified`, plus the nightly full sync.
+  - ALT1–ALT4 ship in bridge 1.11.1, cut from `main` and carried into the 1.12 line (Fishbowl 26.11 upgrade work).
+- **Why:** Matt confirmed defaults A, B, E, F and G on Nov 30.
+
+---
+
+## Label Printing (D-LABEL) — Batch 0 audit, December 1, 2026
+
+### D-LABEL-15 — Bridge line correction (amends D-LABEL-14)
+- **Decision:** The ALT fields ship in bridge 1.11.1, cut from `main`. The same change is carried onto the S17 branch, which is at bridge 1.13.0 and carries the Fishbowl 26.11 work, as 1.13.x. Where D-LABEL-14 says "the 1.12 line", read this S17 line.
+- **Why:** Batch 0 audit: `test` and the S17 branch are on bridge 1.13.0. There is no separate 1.12 line.
+
+### D-LABEL-16 — The 5-minute product read keeps its own cursor
+- **Decision:** The incremental product read (every 5 minutes, on Fishbowl `product.dateLastModified`) records its progress in its own cursor. It never touches the cursor the 02:10 full sync uses to decide whether it has run.
+- **Why:** Batch 0 audit: every product save stamps the full sync's clock, so sharing it would make the nightly sync think it had already run, and it never would again.
+
+### D-LABEL-17 — The nightly full sync marks removed products
+- **Decision:** The 02:10 full sync sets `fb_products.removed_at` on products no longer in Fishbowl, and clears it if one reappears.
+- **Why:** Batch 0 audit: nothing marks a deleted product today, so it would stay searchable in the label kiosk.
+
+### D-LABEL-18 — The kiosk runs in its own Chrome profile
+- **Decision:** The kiosk desktop shortcut starts Chrome in app mode with its own profile (`--user-data-dir`), as the Traveler Kiosk launcher does.
+- **Why:** Batch 0 audit: in a shared profile, the kiosk's PIN sign-in replaces an office SkyNet session in the same Chrome, and its 15-minute idle sign-out logs the office user out. The S17 decisions record this happening once already.
+
+### D-LABEL-19 — label_stations: explicit deny-all policy
+- **Decision:** `label_stations` (token hashes) gets an explicit deny-all policy, as the PIN tables do. It is not added to the RLS guardrail's service-role-only allowlist.
+- **Why:** Batch 0 audit: an allowlist entry fails the security check on every pull request from a branch that lacks it, once the table exists on TEST.
+
+### D-SHORT-08 — Re-queue on a stock WO with no assembly line (2026-12-03; amends D-S8-10)
+**What:** Resolve Shortfall → Re-queue no longer requires a `work_order_assemblies` row. When the WO has none and the shorting job carries none, the new RQ job is created with `work_order_assembly_id` NULL, anchored to the work order alone like the job it replaces. Assembly WOs keep the WOA anchor; the new job's component, documents and routing still come from the shorting job's component (D-S8-10, D-S8-11).
+**Why:** Stock work orders for a single manufactured part are created without a WOA line (56 open on PROD, Dec 3), so every stock re-queue failed with "No work_order_assembly found for this WO." First seen on J-000431 (SK244-42, WO-2611-0017, 4,167 of 10,000).
+**Files:** src/components/AllocationResolutionModal.jsx; Docs/Decisions.md.

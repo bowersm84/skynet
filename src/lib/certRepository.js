@@ -7,6 +7,10 @@
 //     custody for one work order (header + one row per component + doc tree).
 //   • searchLot(lotNumber) powers the LOT SEARCH VIEW — a universal lot lookup
 //     that resolves component_lot parent/child chains both directions.
+//   • getProductLotTraceability(productLotId) powers the PRODUCT LOT VIEW — the
+//     same payload for a cert_product_lots record: a product + lot with no work
+//     order and no job (D-CERT-14/15). One builder, buildTraceability(scope),
+//     serves both scopes; record CRUD and the link writes are in certProductLots.js.
 //
 // New tables (deployed outside the schema dump; see task schema):
 //   component_lots(id, part_id, lot_number UNIQUE, parent_lot_id self-FK, vendor,
@@ -111,6 +115,8 @@ export async function resolveLotLineage(seedLotId) {
   ;(parts || []).forEach((p) => { partsById[p.id] = p })
   const docsByLot = groupBy(docs, 'component_lot_id')
   const linksByLot = groupBy(links, 'component_lot_id')
+  // D-CERT-16: product-lot cert records these lots are linked to.
+  const productLotsByLot = await fetchProductLotsByComponentLot(lotIds)
 
   // resolve linked WO numbers
   const woIds = uniq((links || []).map((l) => l.work_order_id))
@@ -133,12 +139,75 @@ export async function resolveLotLineage(seedLotId) {
     workOrders: (linksByLot[l.id] || [])
       .map((lk) => woById[lk.work_order_id])
       .filter(Boolean),
+    productLots: productLotsByLot[l.id] || [],
   }))
 
   // root = the lot with no parent in the set (topmost purchase lot)
   const idSet = new Set(decorated.map((l) => l.id))
   const root = decorated.find((l) => !l.parent_lot_id || !idSet.has(l.parent_lot_id))
   return { lots: decorated, rootId: root ? root.id : decorated[0].id }
+}
+
+// D-CERT-16: { component_lot_id: [{ id, lot_number, part_number, customer }] } —
+// the live product-lot cert records each component lot is linked to (voided
+// records are left out). A load error is logged and treated as no links.
+async function fetchProductLotsByComponentLot(lotIds) {
+  if (!lotIds || lotIds.length === 0) return {}
+  const { data: links, error } = await supabase
+    .from('cert_product_lot_component_lots')
+    .select('cert_product_lot_id, component_lot_id')
+    .in('component_lot_id', lotIds)
+  if (error) {
+    console.error('cert_product_lot_component_lots load failed (continuing):', error)
+    return {}
+  }
+  const recordIds = uniq((links || []).map((l) => l.cert_product_lot_id))
+  if (recordIds.length === 0) return {}
+  const { data: records } = await supabase
+    .from('cert_product_lots')
+    .select('id, part_id, lot_number, customer, voided_at')
+    .in('id', recordIds)
+  const live = (records || []).filter((r) => !r.voided_at)
+  const partIds = uniq(live.map((r) => r.part_id))
+  let partNumberById = {}
+  if (partIds.length) {
+    const { data: parts } = await supabase.from('parts').select('id, part_number').in('id', partIds)
+    ;(parts || []).forEach((p) => { partNumberById[p.id] = p.part_number })
+  }
+  const recordById = {}
+  live.forEach((r) => {
+    recordById[r.id] = { id: r.id, lot_number: r.lot_number, part_number: partNumberById[r.part_id] || null, customer: r.customer }
+  })
+  const out = {}
+  for (const l of links || []) {
+    const rec = recordById[l.cert_product_lot_id]
+    if (!rec) continue
+    if (!out[l.component_lot_id]) out[l.component_lot_id] = []
+    out[l.component_lot_id].push(rec)
+  }
+  return out
+}
+
+// D-CERT-15: every assembly_bom row under a product, walked level by level — a
+// component that has BOM rows of its own is a sub-assembly and is walked too.
+// Cycle-guarded. A product with no BOM returns [].
+async function walkProductBom(rootPartId) {
+  const rows = []
+  const seen = new Set([rootPartId])
+  let frontier = [rootPartId]
+  while (frontier.length) {
+    const { data } = await supabase
+      .from('assembly_bom')
+      .select('assembly_id, component_id, quantity, sort_order')
+      .in('assembly_id', frontier)
+    const next = []
+    for (const r of data || []) {
+      rows.push(r)
+      if (!seen.has(r.component_id)) { seen.add(r.component_id); next.push(r.component_id) }
+    }
+    frontier = next
+  }
+  return rows
 }
 
 // ---------------------------------------------------------------------------
@@ -219,36 +288,76 @@ export async function searchWorkOrders(term) {
 //   are appended after the ordered BOM components.
 export async function getWorkOrderTraceability(workOrderId) {
   if (!workOrderId) return null
+  return buildTraceability({ kind: 'work_order', id: workOrderId })
+}
 
-  // --- WO header ---
-  const { data: wo, error: woErr } = await supabase
-    .from('work_orders')
-    .select('id, wo_number, customer, po_number, status, order_quantity, stock_quantity, due_date, notes, created_at, closed_at')
-    .eq('id', workOrderId)
-    .maybeSingle()
-  if (woErr || !wo) return null
+// D-CERT-15: the same { header, components } payload for a product-lot cert record
+// (cert_product_lots) — a product + lot with NO work order and NO job. Components
+// come from the product's BOM tree; sources are the lots and SkyNet jobs linked to
+// the record; documents on the product itself ride on header.productDocs.
+export async function getProductLotTraceability(productLotId) {
+  if (!productLotId) return null
+  return buildTraceability({ kind: 'product_lot', id: productLotId })
+}
 
-  // --- assemblies (all levels) ---
-  const { data: woas } = await supabase
-    .from('work_order_assemblies')
-    .select('id, assembly_id, status, quantity, good_quantity, bad_quantity, order_quantity, stock_quantity, assembly_lot_number, assembly_completed_at, assembly_completed_by, parent_work_order_assembly_id')
-    .eq('work_order_id', workOrderId)
+// One builder for both scopes — `scope` = { kind: 'work_order' | 'product_lot', id }.
+// The work-order path is the original walk. The product-lot path swaps three things
+// only: where the header comes from, where the component set comes from (the
+// product's BOM tree instead of the WO's assemblies) and which link tables are read.
+async function buildTraceability(scope) {
+  const isProductLot = scope.kind === 'product_lot'
+  const workOrderId = isProductLot ? null : scope.id
 
-  const assemblyPartIds = uniq((woas || []).map((a) => a.assembly_id))
+  let wo = null
+  let woas = []
+  let productLot = null
+  if (isProductLot) {
+    const { data: plRow, error: plErr } = await supabase
+      .from('cert_product_lots')
+      .select('id, part_id, lot_number, customer, po_number, sales_order_number, part_number_ordered, quantity, notes, created_by, created_at, updated_at, voided_at, void_reason')
+      .eq('id', scope.id)
+      .maybeSingle()
+    if (plErr || !plRow) return null
+    productLot = plRow
+  } else {
+    // --- WO header ---
+    const { data: woRow, error: woErr } = await supabase
+      .from('work_orders')
+      .select('id, wo_number, customer, po_number, status, order_quantity, stock_quantity, due_date, notes, created_at, closed_at')
+      .eq('id', workOrderId)
+      .maybeSingle()
+    if (woErr || !woRow) return null
+    wo = woRow
+
+    // --- assemblies (all levels) ---
+    const { data: woaRows } = await supabase
+      .from('work_order_assemblies')
+      .select('id, assembly_id, status, quantity, good_quantity, bad_quantity, order_quantity, stock_quantity, assembly_lot_number, assembly_completed_at, assembly_completed_by, parent_work_order_assembly_id')
+      .eq('work_order_id', workOrderId)
+    woas = woaRows || []
+  }
+
+  // Product lot: the product's whole BOM tree stands in for the WO's assemblies.
+  const productBomRows = isProductLot ? await walkProductBom(productLot.part_id) : []
+  const assemblyPartIds = isProductLot
+    ? uniq([productLot.part_id, ...productBomRows.map((b) => b.assembly_id)])
+    : uniq((woas || []).map((a) => a.assembly_id))
 
   const JOB_COLS = 'id, job_number, component_id, part_id, assigned_machine_id, status, quantity, good_pieces, bad_pieces, post_mfg_good_qty, qty_override, production_lot_number, finishing_lot_number, work_order_id, work_order_assembly_id'
 
-  // --- native jobs on this WO ---
-  const { data: jobs } = await supabase
-    .from('jobs')
-    .select(JOB_COLS)
-    .eq('work_order_id', workOrderId)
+  // --- native jobs on this WO (a product lot has none — every job is linked in) ---
+  const { data: jobs } = isProductLot
+    ? { data: [] }
+    : await supabase
+      .from('jobs')
+      .select(JOB_COLS)
+      .eq('work_order_id', workOrderId)
 
   // --- jobs linked in from OTHER work orders / stock runs (cross-WO sourcing) ---
   const { data: wcjRows } = await supabase
-    .from('work_order_component_jobs')
+    .from(isProductLot ? 'cert_product_lot_jobs' : 'work_order_component_jobs')
     .select('id, job_id, notes')
-    .eq('work_order_id', workOrderId)
+    .eq(isProductLot ? 'cert_product_lot_id' : 'work_order_id', scope.id)
   const linkedJobIds = uniq((wcjRows || []).map((r) => r.job_id))
   let linkedJobs = []
   const linkIdByJob = {}
@@ -286,8 +395,8 @@ export async function getWorkOrderTraceability(workOrderId) {
   const machineIds = uniq(allJobs.map((j) => j.assigned_machine_id))
 
   // --- BOM of every assembly on this WO ---
-  let bomRows = []
-  if (assemblyPartIds.length) {
+  let bomRows = productBomRows
+  if (!isProductLot && assemblyPartIds.length) {
     const { data } = await supabase
       .from('assembly_bom')
       .select('assembly_id, component_id, quantity, sort_order')
@@ -297,9 +406,9 @@ export async function getWorkOrderTraceability(workOrderId) {
 
   // --- purchased/manual component lots linked to this WO (any part type) ---
   const { data: wclRows } = await supabase
-    .from('work_order_component_lots')
+    .from(isProductLot ? 'cert_product_lot_component_lots' : 'work_order_component_lots')
     .select('id, component_lot_id, notes')
-    .eq('work_order_id', workOrderId)
+    .eq(isProductLot ? 'cert_product_lot_id' : 'work_order_id', scope.id)
   const linkedLotIds = uniq((wclRows || []).map((l) => l.component_lot_id))
 
   let lotsById = {}
@@ -311,6 +420,15 @@ export async function getWorkOrderTraceability(workOrderId) {
     ])
     ;(lots || []).forEach((l) => { lotsById[l.id] = l })
     lotDocsByLot = groupBy(lotDocs, 'component_lot_id')
+  }
+
+  // Parent lot numbers (e.g. the raw receipt behind a plated lot), carried on each
+  // lot source so a product-lot package can prefill its Production Lot # (D-CERTPKG-15).
+  const parentLotNumberById = {}
+  const parentLotIds = uniq(Object.values(lotsById).map((l) => l.parent_lot_id))
+  if (parentLotIds.length) {
+    const { data: parentLots } = await supabase.from('component_lots').select('id, lot_number').in('id', parentLotIds)
+    ;(parentLots || []).forEach((p) => { parentLotNumberById[p.id] = p.lot_number })
   }
 
   // --- gather all part records we need to name ---
@@ -399,6 +517,7 @@ export async function getWorkOrderTraceability(workOrderId) {
   const namesMap = await fetchProfileNames([
     ...(woas || []).map((a) => a.assembly_completed_by),
     ...Object.values(lotsById).map((l) => l.received_by),
+    productLot?.created_by,
   ])
 
   // ---- build header ----
@@ -415,7 +534,7 @@ export async function getWorkOrderTraceability(workOrderId) {
     ? (woas || []).reduce((n, a) => n + (a.bad_quantity || 0), 0)
     : (jobs || []).reduce((n, j) => n + (j.bad_pieces || 0), 0)
 
-  const header = {
+  const woHeader = isProductLot ? null : {
     id: wo.id,
     wo_number: wo.wo_number,
     customer: wo.customer,
@@ -451,6 +570,44 @@ export async function getWorkOrderTraceability(workOrderId) {
       }
     }),
   }
+
+  // D-CERT-15: a product-lot record carries its own header. `scope` tells every
+  // consumer which link tables the payload belongs to (work orders get one too).
+  // header.productDocs is attached further down, with the document load.
+  const productPart = isProductLot ? partsById[productLot.part_id] : null
+  const header = isProductLot
+    ? {
+        id: productLot.id,
+        scope: { kind: 'product_lot', id: productLot.id },
+        wo_number: null,
+        lot_number: productLot.lot_number,
+        customer: productLot.customer,
+        po_number: productLot.po_number,
+        sales_order_number: productLot.sales_order_number,
+        part_number_ordered: productLot.part_number_ordered,
+        quantity: productLot.quantity,
+        status: productLot.voided_at ? 'voided' : 'open',
+        voided_at: productLot.voided_at,
+        void_reason: productLot.void_reason,
+        notes: productLot.notes,
+        created_at: productLot.created_at,
+        created_by_name: namesMap[productLot.created_by] || null,
+        part_id: productLot.part_id,
+        part: productPart
+          ? {
+              id: productPart.id,
+              part_number: productPart.part_number,
+              description: productPart.description,
+              part_type: productPart.part_type,
+              drawing_revision: productPart.drawing_revision,
+              specification: productPart.specification,
+            }
+          : null,
+        assemblies: [],
+        has_bom: productBomRows.length > 0,
+        productDocs: [],
+      }
+    : { ...woHeader, scope: { kind: 'work_order', id: wo.id } }
 
   // ---- per-job source builder (identical chain for native + linked jobs) ----
   const buildJobSource = (job, { native, linkedFromWo, linkId }) => {
@@ -552,6 +709,7 @@ export async function getWorkOrderTraceability(workOrderId) {
       received_at: lot.received_at,
       received_by_name: namesMap[lot.received_by] || null,
       parent_lot_id: lot.parent_lot_id,
+      parent_lot_number: lot.parent_lot_id ? parentLotNumberById[lot.parent_lot_id] || null : null,
       process_description: lot.process_description,
       documents,
       docCount: documents.length,
@@ -601,11 +759,20 @@ export async function getWorkOrderTraceability(workOrderId) {
     componentPartIds.push(pid)
     seenPart.add(pid)
   }
+  const bomLeafCount = componentPartIds.length
   for (const s of [...nativeJobSources, ...linkedJobSources]) {
     if (s.component_id && !seenPart.has(s.component_id)) { componentPartIds.push(s.component_id); seenPart.add(s.component_id) }
   }
   for (const pid of Object.keys(lotSourcesByPart)) {
     if (!seenPart.has(pid)) { componentPartIds.push(pid); seenPart.add(pid) }
+  }
+  // D-CERT-15: a product lot whose product has no BOM components (a single part, or
+  // a product whose BOM is not entered yet) certifies the product itself — it leads
+  // the list as a component line, so there is always a line to link lots, jobs and
+  // documents to.
+  if (isProductLot && bomLeafCount === 0 && !seenPart.has(productLot.part_id)) {
+    componentPartIds.unshift(productLot.part_id)
+    seenPart.add(productLot.part_id)
   }
 
   // D-CERT-13: supplementary documents compliance attaches to a component line on
@@ -613,13 +780,21 @@ export async function getWorkOrderTraceability(workOrderId) {
   // Listed in the component's Documents panel and merged into cert packages; they
   // never change sourceCount / documentedSourceCount / docsComplete. A load error
   // (e.g. table not yet migrated) is logged and treated as no documents.
-  const { data: wocdRows, error: wocdErr } = await supabase
-    .from('work_order_component_documents')
-    .select('id, work_order_id, part_id, document_type, file_name, file_path, file_size, mime_type, notes, uploaded_by, uploaded_at')
-    .eq('work_order_id', workOrderId)
-    .order('uploaded_at', { ascending: true })
-  if (wocdErr) console.error('work_order_component_documents load failed (continuing):', wocdErr)
-  const additionalDocsByPart = groupBy(wocdRows, 'part_id')
+  const { data: wocdRows, error: wocdErr } = isProductLot
+    ? await supabase
+      .from('cert_product_lot_documents')
+      .select('id, cert_product_lot_id, part_id, document_type, file_name, file_path, file_size, mime_type, notes, uploaded_by, uploaded_at')
+      .eq('cert_product_lot_id', scope.id)
+      .order('uploaded_at', { ascending: true })
+    : await supabase
+      .from('work_order_component_documents')
+      .select('id, work_order_id, part_id, document_type, file_name, file_path, file_size, mime_type, notes, uploaded_by, uploaded_at')
+      .eq('work_order_id', workOrderId)
+      .order('uploaded_at', { ascending: true })
+  if (wocdErr) console.error('component documents load failed (continuing):', wocdErr)
+  // D-CERT-15: a product-lot document with no part_id belongs to the product itself.
+  const additionalDocsByPart = groupBy((wocdRows || []).filter((d) => d.part_id), 'part_id')
+  if (isProductLot) header.productDocs = (wocdRows || []).filter((d) => !d.part_id)
 
   const components = componentPartIds.map((partId) => {
     const part = partsById[partId]
@@ -748,6 +923,7 @@ export async function searchLot(lotNumber) {
       rootId: lineage.rootId,
       documents: self?.documents || [],
       workOrders: uniq(lineage.lots.flatMap((l) => (l.workOrders || []).map((w) => JSON.stringify(w)))).map((s) => JSON.parse(s)),
+      productLots: uniq(lineage.lots.flatMap((l) => (l.productLots || []).map((p) => JSON.stringify(p)))).map((s) => JSON.parse(s)),
     })
   }
 
@@ -860,6 +1036,38 @@ export async function searchLot(lotNumber) {
         customer: wo?.customer || null,
         part_number: partById[r.assembly_id]?.part_number || null,
       })
+    }
+  }
+
+  // --- cert_product_lots.lot_number (D-CERT-16: product-lot cert records) ---
+  {
+    const PL_COLS = 'id, part_id, lot_number, customer, po_number, voided_at'
+    const [{ data: plExact }, { data: plLike }] = await Promise.all([
+      supabase.from('cert_product_lots').select(PL_COLS).eq('lot_number', raw),
+      supabase.from('cert_product_lots').select(PL_COLS).ilike('lot_number', like),
+    ])
+    const plSeen = new Set()
+    const plRows = [...(plExact || []), ...(plLike || [])].filter((r) => {
+      if (r.voided_at || plSeen.has(r.id)) return false
+      plSeen.add(r.id)
+      return true
+    })
+    if (plRows.length) {
+      const { data: plParts } = await supabase.from('parts').select('id, part_number').in('id', uniq(plRows.map((r) => r.part_id)))
+      const plPartById = {}
+      ;(plParts || []).forEach((p) => { plPartById[p.id] = p })
+      for (const r of plRows) {
+        hits.push({
+          type: 'cert_product_lot',
+          typeLabel: 'Product Lot',
+          exact: r.lot_number === raw,
+          lot_number: r.lot_number,
+          product_lot_id: r.id,
+          part_number: plPartById[r.part_id]?.part_number || null,
+          customer: r.customer,
+          po_number: r.po_number,
+        })
+      }
     }
   }
 

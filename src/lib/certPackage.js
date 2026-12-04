@@ -5,7 +5,8 @@
 // Responsibilities:
 //   • part_cert_profiles  — per-part STATIC cover data, reused across every
 //     package for that part (get/save).
-//   • cert_signatures     — per-user signature + stamp images and title. Users
+//   • cert_signatures     — per-user signature image and title (no stamp since
+//     D-CERTPKG-20). Users
 //     may only write their OWN row (RLS). The final PDF bears ONLY the approver's
 //     stored signature, applied at Approve & Sign under their login.
 //   • cert_packages       — the permanent package log. Drafts carry form_data;
@@ -20,7 +21,7 @@
 //
 import { supabase } from './supabase'
 import { uploadDocument, getDocumentUrl } from './s3'
-import { getWorkOrderTraceability } from './certRepository'
+import { getWorkOrderTraceability, getProductLotTraceability } from './certRepository'
 import { generateCertPackagePdf } from './certPackagePdf'
 import { fetchTravelerData, buildTravelerModel } from './traveler'
 
@@ -63,8 +64,10 @@ export const PROFILE_BOOLEAN_FIELDS = [
   'conflict_minerals', 'rohs_compliant', 'dfars_compliant',
   'nadcap_plating', 'nadcap_heat_treat',
 ]
+// D-CERTPKG-18: 'primer' is no longer on the form or the cover. The column and any
+// value already stored are left alone — a profile save does not write it.
 export const PROFILE_TEXT_FIELDS = [
-  'tso_c148', 'camloc_equivalent', 'monadnock_equivalent', 'primer',
+  'tso_c148', 'camloc_equivalent', 'monadnock_equivalent',
   'assy_country_of_origin', 'notes',
 ]
 
@@ -121,23 +124,20 @@ export async function getMySignature(userId) {
   return data || null
 }
 
-// Upload a signature and/or stamp PNG to signatures/{userId}/ and upsert the row.
-// Existing image paths are preserved when a new file isn't supplied. `title` is
-// the typed line rendered under the signature on the cover.
-export async function saveMySignature(userId, { signatureFile, stampFile, title }) {
+// Upload a signature PNG to signatures/{userId}/ and upsert the row. The existing
+// image path is preserved when a new file isn't supplied. `title` is the typed
+// line rendered under the signature on the cover. D-CERTPKG-20: there is no stamp.
+// The stamp_image_path column and any stamp already stored are left alone — this
+// save does not write them, and nothing reads them.
+export async function saveMySignature(userId, { signatureFile, title }) {
   if (!userId) return { error: new Error('user required') }
   const existing = await getMySignature(userId)
 
   let signature_image_path = existing?.signature_image_path || null
-  let stamp_image_path = existing?.stamp_image_path || null
 
   if (signatureFile) {
     const up = await uploadDocument(signatureFile, `signatures/${userId}`)
     signature_image_path = up.filePath
-  }
-  if (stampFile) {
-    const up = await uploadDocument(stampFile, `signatures/${userId}`)
-    stamp_image_path = up.filePath
   }
 
   const { data, error } = await supabase
@@ -146,7 +146,6 @@ export async function saveMySignature(userId, { signatureFile, stampFile, title 
       {
         user_id: userId,
         signature_image_path,
-        stamp_image_path,
         title: title ?? existing?.title ?? null,
       },
       { onConflict: 'user_id' }
@@ -171,21 +170,73 @@ function findJobSource(trace, jobId) {
   return { source: null, component: null }
 }
 
+// D-CERTPKG-17: every lot each linked lot was made from, oldest first — its parent,
+// that lot's parent, and so on: the supplier receipt and any intermediate lot,
+// whether or not those lots are linked themselves. { lotId: ['52029', …] }
+async function lotAncestryByLot(trace) {
+  const lots = (trace?.components || []).flatMap((c) => (c.sources || []).filter((s) => s.kind === 'lot'))
+  const known = {} // lot id -> { lot_number, parent_lot_id }
+  lots.forEach((s) => { known[s.lot_id] = { lot_number: s.lot_number, parent_lot_id: s.parent_lot_id || null } })
+  let pending = uniq(lots.map((s) => s.parent_lot_id).filter((id) => id && !known[id]))
+  for (let depth = 0; pending.length && depth < 10; depth++) {
+    const { data } = await supabase.from('component_lots').select('id, lot_number, parent_lot_id').in('id', pending)
+    ;(data || []).forEach((l) => { known[l.id] = { lot_number: l.lot_number, parent_lot_id: l.parent_lot_id || null } })
+    pending = uniq((data || []).map((l) => l.parent_lot_id).filter((id) => id && !known[id]))
+  }
+  const out = {}
+  for (const s of lots) {
+    const before = []
+    const seen = new Set([s.lot_id])
+    let id = s.parent_lot_id
+    while (id && known[id] && !seen.has(id)) {
+      seen.add(id)
+      before.unshift(known[id].lot_number)
+      id = known[id].parent_lot_id
+    }
+    out[s.lot_id] = before
+  }
+  return out
+}
+
 // One cover-table row per traceability component, lots aggregated across all its
 // sources, origin resolved from the part profile's component_origins map.
-function componentRows(trace, componentOrigins) {
+function componentRows(trace, componentOrigins, { productLot = false, ancestry = {} } = {}) {
   return (trace?.components || []).map((c) => {
     const jobs = c.sources.filter((s) => s.kind === 'job')
     const lots = c.sources.filter((s) => s.kind === 'lot')
-    const finalLots = uniq([
-      ...jobs.flatMap((s) => s.fln || []),
-      ...lots.map((s) => s.lot_number),
-    ])
-    const productionLots = uniq(jobs.flatMap((s) => s.pln || []))
-    const materialLots = uniq([
-      ...jobs.flatMap((s) => s.materialLots || []),
-      ...lots.map((s) => s.lot_number),
-    ])
+    // Product-lot packages only (D-CERTPKG-15, D-CERTPKG-17): a linked lot that
+    // another linked lot was made from — the receipt behind a plated lot — is not a
+    // Final Lot #; the last lot of each chain is. Work-order packages list every
+    // linked lot, as before.
+    const before = (s) => ancestry[s.lot_id] || (s.parent_lot_number ? [s.parent_lot_number] : [])
+    const madeFrom = new Set(lots.flatMap(before))
+    const finalLotSources = productLot ? lots.filter((s) => !madeFrom.has(s.lot_number)) : lots
+    // Product lots: when lots are linked, the Final Lot # is their last lot and a
+    // linked job's FLN joins the Production Lot(s) # (Matt, Dec 4: the dry-film FLN
+    // on the nut plate). A component fed by jobs alone keeps its FLN as the final lot.
+    const finalLots = productLot
+      ? uniq(finalLotSources.length ? finalLotSources.map((s) => s.lot_number) : jobs.flatMap((s) => s.fln || []))
+      : uniq([
+        ...jobs.flatMap((s) => s.fln || []),
+        ...finalLotSources.map((s) => s.lot_number),
+      ])
+    // Production Lot(s) # on a product lot: every lot the final lot was made from,
+    // oldest first (the receipt and any intermediate lot), or the lot itself when it
+    // has none; then the linked jobs' PLNs, then their FLNs. A linked lot is not its
+    // own material lot. Work-order packages keep the original derivation.
+    const productionLots = productLot
+      ? uniq([
+        ...finalLotSources.flatMap((s) => (before(s).length ? before(s) : [s.lot_number])),
+        ...jobs.flatMap((s) => s.pln || []),
+        ...(finalLotSources.length ? jobs.flatMap((s) => s.fln || []) : []),
+      ])
+      : uniq(jobs.flatMap((s) => s.pln || []))
+    const materialLots = productLot
+      ? uniq(jobs.flatMap((s) => s.materialLots || []))
+      : uniq([
+        ...jobs.flatMap((s) => s.materialLots || []),
+        ...lots.map((s) => s.lot_number),
+      ])
     return {
       part_id: c.part_id,
       part_number: c.part_number,
@@ -350,6 +401,8 @@ export async function buildPackageDataset(workOrderId, jobId, { includeTraveler 
     quantity_shipped: goodQty ?? '',
     lot_number: finishingLotNumber || '',
     assembly_lot_number: assemblyLotNumber,
+    // D-CERTPKG-18: the cover's Drawing Rev, from the part and editable on the draft.
+    drawing_revision: autoFields.drawing_revision || '',
     emailed_to: '',
     material_lot_overrides: materialLotOverrides,
     heat_number_overrides: heatNumberOverrides,
@@ -384,12 +437,185 @@ export async function buildPackageDataset(workOrderId, jobId, { includeTraveler 
   }
 }
 
+// The three per-component lot cells a product-lot package enters (D-CERTPKG-15).
+export const PRODUCT_LOT_CELL_KEYS = ['final_lot_overrides', 'production_lot_overrides', 'material_lot_overrides']
+
+// D-CERTPKG-16: the two quantities on a product-lot package's cover. Both follow the
+// record's Lot Quantity until a different number is typed on the draft.
+const PRODUCT_LOT_QUANTITY_KEYS = ['quantity_shipped', 'qc_quantity']
+
+const sameQuantity = (a, b) => {
+  const norm = (v) => String(v ?? '').replace(/,/g, '').trim()
+  return norm(a) !== '' && norm(a) === norm(b)
+}
+
+// What a product-lot DRAFT stores for those two quantities: one that equals the
+// record's Lot Quantity is stored blank, and blank means "follow the record" — so the
+// count can be entered on the record later, or corrected there, and every draft picks
+// it up. A different number typed on the draft is stored as typed.
+export function productLotDraftEntries(formData, recordQuantity) {
+  const out = { ...(formData || {}) }
+  for (const key of PRODUCT_LOT_QUANTITY_KEYS) {
+    if (sameQuantity(out[key], recordQuantity)) out[key] = ''
+  }
+  return out
+}
+
+// The other half: a quantity stored blank reads as the record's Lot Quantity — on the
+// draft form (draftFormState) and when the package is approved (approveAndGenerate).
+// It is written with the thousands separator (4,665), as on the hand-built packages.
+function withRecordQuantities(dataset, entries) {
+  const out = { ...(entries || {}) }
+  for (const key of PRODUCT_LOT_QUANTITY_KEYS) {
+    if (String(out[key] ?? '').trim() !== '') continue
+    const recordQuantity = dataset?.entryDefaults?.[key]
+    out[key] = typeof recordQuantity === 'number' ? recordQuantity.toLocaleString('en-US') : (recordQuantity ?? '')
+  }
+  return out
+}
+
+// A product-lot package is not approved with either quantity missing. Returns the
+// message to show, or '' when both are there. The draft form checks what is on screen;
+// approveAndGenerate checks what it is about to freeze.
+export function missingProductLotQuantities(formData) {
+  const missing = [['Qty Shipped', formData?.quantity_shipped], ['Quality Control Release Quantity', formData?.qc_quantity]]
+    .filter(([, value]) => String(value ?? '').trim() === '')
+    .map(([label]) => label)
+  if (missing.length === 0) return ''
+  return `${missing.join(' and ')} ${missing.length === 1 ? 'is' : 'are'} blank. Enter the Lot Quantity on the record (Edit in its header) or type the quantity on the draft, then approve.`
+}
+
+// D-CERTPKG-14: the dataset for a PRODUCT-LOT package — the same { autoFields,
+// profileFields, entryDefaults, mergeList } shape as buildPackageDataset, built from
+// a cert_product_lots record instead of a work order + job. There is no job, so
+// there is no traveler, no FLN / PLN / machine and nothing to write heat numbers
+// back to. The part certified is the record's product.
+export async function buildProductLotPackageDataset(productLotId) {
+  const trace = await getProductLotTraceability(productLotId)
+  if (!trace) return null
+  const h = trace.header
+  const partId = h.part_id
+
+  const profile = await getOrCreatePartCertProfile(partId)
+  const componentOrigins = profile?.component_origins || {}
+  const ancestry = await lotAncestryByLot(trace)
+  const rows = componentRows(trace, componentOrigins, { productLot: true, ancestry })
+
+  // The cover's three lot cells per component, prefilled from the linked lots and
+  // jobs; compliance corrects them on the draft form (D-CERTPKG-15).
+  const finalLotOverrides = {}
+  const productionLotOverrides = {}
+  const materialLotOverrides = {}
+  rows.forEach((r) => {
+    finalLotOverrides[r.part_number] = (r.final_lots || []).join(', ')
+    productionLotOverrides[r.part_number] = (r.production_lots || []).join(', ')
+    materialLotOverrides[r.part_number] = (r.material_lots || []).join(', ')
+  })
+
+  const productPartNumber = h.part?.part_number || null
+  const autoFields = {
+    wo_number: null,
+    customer: h.customer || null,
+    po_number: h.po_number || null,
+    sales_order_number: h.sales_order_number || null,
+    assy_part_number: productPartNumber,
+    // "Part # Ordered" — what the customer ordered, when it differs from SkyNet's number.
+    part_number: h.part_number_ordered || productPartNumber,
+    part_description: h.part?.description || null,
+    drawing_revision: h.part?.drawing_revision || null,
+    specification: h.part?.specification || null,
+    good_qty: h.quantity ?? null,
+    lot_number: h.lot_number || null,
+    finishing_lot_number: null,
+    production_lot_number: null,
+    job_number: null,
+    machine_code: null,
+    assemblies: [],
+    components: rows,
+  }
+
+  const mergeList = await buildMergeList(trace)
+
+  const entryDefaults = {
+    quantity_shipped: h.quantity ?? '',
+    lot_number: h.lot_number || '',
+    assembly_lot_number: '',
+    // D-CERTPKG-18: the cover's Drawing Rev, from the product and editable on the draft.
+    drawing_revision: h.part?.drawing_revision || '',
+    emailed_to: '',
+    final_lot_overrides: finalLotOverrides,
+    production_lot_overrides: productionLotOverrides,
+    material_lot_overrides: materialLotOverrides,
+    heat_number_overrides: {},
+    // Lot Assembly Test block
+    test_date: '',
+    test_performance: '',
+    test_inspector: '',
+    test_calibration_due: '',
+    // Quality Control Release block
+    qc_date: '',
+    qc_quantity: h.quantity ?? '',
+    qc_inspector: '',
+    // Document arrangement — no Job Traveler group: there is no job.
+    doc_arrangement: defaultArrangement(mergeList, { traveler: false }),
+  }
+
+  return {
+    scope: { kind: 'product_lot', id: productLotId },
+    productLotId,
+    workOrderId: null,
+    jobId: null,
+    partId,
+    partNumber: productPartNumber,
+    lotNumber: h.lot_number || null,
+    voided: !!h.voided_at,
+    finishingLotNumber: null,
+    productionLotNumber: null,
+    autoFields,
+    profileFields: profile,
+    entryDefaults,
+    receivingByComponent: {},
+    traveler: null,
+    mergeList,
+  }
+}
+
+// D-CERTPKG-14: the dataset behind a cert_packages row, whichever scope it belongs to.
+export async function buildDatasetForPackage(pkg, opts = {}) {
+  if (pkg?.cert_product_lot_id) return buildProductLotPackageDataset(pkg.cert_product_lot_id)
+  return buildPackageDataset(pkg.work_order_id, pkg.job_id, opts)
+}
+
+// The form a draft opens with: the dataset's defaults under whatever the package has
+// saved. On a product-lot draft a lot cell that is still blank keeps following the
+// linked lots, so a lot linked after the draft was created appears without retyping
+// (D-CERTPKG-15), and a quantity saved blank shows the record's Lot Quantity, so a
+// count entered or corrected on the record appears the same way (D-CERTPKG-16).
+// Work-order drafts get exactly the original merge.
+export function draftFormState(dataset, formData) {
+  const base = { ...(dataset?.entryDefaults || {}), ...(formData || {}) }
+  if (dataset?.scope?.kind !== 'product_lot') return base
+  for (const key of PRODUCT_LOT_CELL_KEYS) {
+    const merged = { ...(dataset.entryDefaults?.[key] || {}) }
+    for (const [partNumber, value] of Object.entries(formData?.[key] || {})) {
+      if (String(value ?? '').trim() !== '') merged[partNumber] = value
+    }
+    base[key] = merged
+  }
+  const quantities = withRecordQuantities(dataset, formData)
+  for (const key of PRODUCT_LOT_QUANTITY_KEYS) base[key] = quantities[key]
+  return base
+}
+
 // Flatten the traceability doc chain into an ordered merge list for the PDF.
 // Every entry carries a stable `item_id` so the per-package arrangement (order +
 // inclusion) can reference it across reloads, and `default_excluded` for the
 // document types that are unchecked by default (EXCLUDED_DOC_TYPE_CODES).
 async function buildMergeList(trace) {
   const out = []
+  // D-CERT-15: documents on the product itself (product-lot records only) lead the list.
+  const productPartNumber = trace?.header?.part?.part_number
+  for (const d of trace?.header?.productDocs || []) out.push({ component_part_number: productPartNumber, group: 'Product Document', file_name: d.file_name, file_path: d.file_path, doc_id: d.id })
   for (const c of trace?.components || []) {
     const cp = c.part_number
     for (const s of c.sources || []) {
@@ -444,8 +670,8 @@ const componentGroupId = (partNumber) => `comp:${partNumber || '—'}`
 
 // The arrangement a brand-new draft starts from: natural traceability order,
 // traveler in position 2, default-excluded types unchecked.
-function defaultArrangement(mergeList) {
-  const groupOrder = [COVER_GROUP_ID, TRAVELER_GROUP_ID]
+function defaultArrangement(mergeList, { traveler = true } = {}) {
+  const groupOrder = traveler ? [COVER_GROUP_ID, TRAVELER_GROUP_ID] : [COVER_GROUP_ID]
   const itemOrder = {}
   const inclusion = {}
   for (const d of mergeList || []) {
@@ -480,7 +706,10 @@ export function buildDocumentGroups(dataset, formData) {
   }
 
   ensure(COVER_GROUP_ID, 'Cover Page', { pinned: true, always: true, note: 'QMS-10.4 Certificate of Conformance' })
-  ensure(TRAVELER_GROUP_ID, 'Job Traveler', { always: true, note: 'Generated from SkyNet at approval' })
+  // A product-lot package has no job, so it has no Job Traveler (D-CERTPKG-14).
+  if (dataset?.scope?.kind !== 'product_lot') {
+    ensure(TRAVELER_GROUP_ID, 'Job Traveler', { always: true, note: 'Generated from SkyNet at approval' })
+  }
 
   for (const d of dataset?.mergeList || []) {
     const g = ensure(componentGroupId(d.component_part_number), d.component_part_number || 'Unassigned')
@@ -630,13 +859,77 @@ export async function deleteDraftPackage(packageId) {
   return { error }
 }
 
-// Newest-first package log for a WO, with created/approved profile names attached.
-export async function listPackages(workOrderId) {
-  if (!workOrderId) return []
+// D-CERTPKG-14: a product-lot package is numbered `${part_number}-${lot}-CP${n}`.
+// n is one past the highest CP number already used under that base — any status,
+// any record — so a deleted draft can never make a new number collide with a kept one.
+async function nextProductLotPackageNumber(partNumber, lotNumber) {
+  const base = `${String(partNumber || 'PART').trim()}-${String(lotNumber || 'NOLOT').trim()}`.replace(/\s+/g, '')
+  const { data } = await supabase
+    .from('cert_packages')
+    .select('package_number')
+    .ilike('package_number', `${base}-CP%`)
+  let max = 0
+  for (const r of data || []) {
+    const m = /-CP(\d+)$/.exec(r.package_number || '')
+    if (m && r.package_number.slice(0, m.index).toLowerCase() === base.toLowerCase()) {
+      max = Math.max(max, Number(m[1]))
+    }
+  }
+  return `${base}-CP${max + 1}`
+}
+
+// Create a draft package for a product lot (no work order, no job). A number taken
+// by someone else between the read and the insert is retried.
+export async function createProductLotDraftPackage({ productLotId, partId, partNumber, lotNumber, formData }, profileId) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const package_number = await nextProductLotPackageNumber(partNumber, lotNumber)
+    const { data, error } = await supabase
+      .from('cert_packages')
+      .insert({
+        cert_product_lot_id: productLotId,
+        work_order_id: null,
+        job_id: null,
+        part_id: partId || null,
+        finishing_lot_number: null,
+        package_number,
+        status: 'draft',
+        form_data: formData || {},
+        created_by: profileId || null,
+      })
+      .select('*')
+      .single()
+    const numberTaken = !!error && (error.code === '23505' || /duplicate key/i.test(error.message || ''))
+    if (!numberTaken) return { data, error }
+  }
+  return { data: null, error: new Error('Could not reserve a package number — try again.') }
+}
+
+// "Regenerate" on an approved product-lot package: a NEW draft for the same record,
+// prefilled with the old package's entries. The approved row is never touched.
+export async function regenerateProductLotPackage(pkg, formData, profileId) {
+  const ds = await buildProductLotPackageDataset(pkg.cert_product_lot_id)
+  if (!ds) return { data: null, error: new Error('Could not load the product lot behind this package.') }
+  return createProductLotDraftPackage({
+    productLotId: pkg.cert_product_lot_id,
+    partId: ds.partId,
+    partNumber: ds.partNumber,
+    lotNumber: ds.lotNumber,
+    // D-CERTPKG-16: a quantity that was simply the record's Lot Quantity when the old
+    // package was approved goes back to following the record on the new draft.
+    formData: productLotDraftEntries(formData, pkg.snapshot?.autoFields?.good_qty),
+  }, profileId)
+}
+
+// Newest-first package log for a scope, with created/approved profile names attached.
+// `scopeRef` is a work order id (the original call shape) or a cert scope
+// { kind: 'work_order' | 'product_lot', id } (D-CERTPKG-14).
+export async function listPackages(scopeRef) {
+  const scope = typeof scopeRef === 'string' ? { kind: 'work_order', id: scopeRef } : scopeRef
+  if (!scope?.id) return []
   const { data } = await supabase
     .from('cert_packages')
     .select('*')
-    .eq('work_order_id', workOrderId)
+    .eq(scope.kind === 'product_lot' ? 'cert_product_lot_id' : 'work_order_id', scope.id)
     .order('created_at', { ascending: false })
   const rows = data || []
   const ids = uniq([...rows.map((r) => r.created_by), ...rows.map((r) => r.approved_by)])
@@ -677,8 +970,9 @@ export async function approveAndGenerate(packageId, profile) {
   if (pkg.status === 'approved') return { error: new Error('This package is already approved and cannot be regenerated. Use Regenerate to start a new package.') }
 
   // (ii) freeze snapshot — live dataset + the form values at approval
-  const dataset = await buildPackageDataset(pkg.work_order_id, pkg.job_id, { includeTraveler: true })
+  const dataset = await buildDatasetForPackage(pkg, { includeTraveler: true })
   if (!dataset) return { error: new Error('Could not assemble package data.') }
+  if (dataset.voided) return { error: new Error('This cert record is voided — a package cannot be approved for it.') }
 
   const approvedAt = new Date().toISOString()
   const signing = {
@@ -686,10 +980,16 @@ export async function approveAndGenerate(packageId, profile) {
     title: sig.title || null,
     approved_date: approvedAt,
     signature_image_path: sig.signature_image_path,
-    stamp_image_path: sig.stamp_image_path || null,
   }
 
-  const formData = pkg.form_data || {}
+  // D-CERTPKG-16: a product-lot draft stores a quantity that follows the record as
+  // blank, so the two quantities are resolved here from the record's Lot Quantity and
+  // the resolved numbers are what is frozen. A product-lot package is not approved
+  // with either quantity missing. Work-order packages: form_data as saved, as before.
+  const isProductLotPackage = dataset.scope?.kind === 'product_lot'
+  const formData = isProductLotPackage ? withRecordQuantities(dataset, pkg.form_data) : (pkg.form_data || {})
+  const quantityGap = isProductLotPackage ? missingProductLotQuantities(formData) : ''
+  if (quantityGap) return { error: new Error(quantityGap) }
 
   // Heat numbers entered on this package fill material_receiving where it is
   // still NULL. Failures never block approval (see writeBackHeatNumbers).
@@ -708,6 +1008,8 @@ export async function approveAndGenerate(packageId, profile) {
     signing,
     package_number: pkg.package_number,
     frozen_at: approvedAt,
+    // D-CERTPKG-14: present on product-lot packages only.
+    ...(dataset.scope ? { scope: dataset.scope } : {}),
   }
 
   // (iii) generate the merged PDF
@@ -745,6 +1047,8 @@ export async function approveAndGenerate(packageId, profile) {
     .update({
       status: 'approved',
       snapshot,
+      // D-CERTPKG-16: product-lot packages only — form_data matches what was frozen.
+      ...(isProductLotPackage ? { form_data: formData } : {}),
       file_path: filePath,
       conversion_manifest,
       approved_by: userId || null,

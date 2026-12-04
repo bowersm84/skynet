@@ -157,12 +157,11 @@ function newFlow(pdf, font, bold) {
       for (const r of rows) drawRow(r)
     },
 
-    // Two-pairs-per-row label/value grid.
-    fieldGrid(pairsRows, { size = 8, labelW = 0.18, valueW = 0.32 } = {}) {
-      const cols = [
-        { w: labelW }, { w: valueW }, { w: labelW }, { w: valueW },
-      ]
-      const rows = pairsRows.map(([lL, lV, rL, rV]) => [lL, lV, rL ?? '', rV ?? ''])
+    // Two-pairs-per-row label/value grid. `widths` sets other column fractions
+    // (the even columns are labels), e.g. [0.18, 0.82] for one label + one wide value.
+    fieldGrid(pairsRows, { size = 8, labelW = 0.18, valueW = 0.32, widths = null } = {}) {
+      const cols = (widths || [labelW, valueW, labelW, valueW]).map((w) => ({ w }))
+      const rows = pairsRows.map((r) => cols.map((_, i) => r[i] ?? ''))
       // shade label columns via a custom draw
       const totalW = cols.reduce((n, c) => n + c.w, 0)
       const colX = []
@@ -223,29 +222,31 @@ async function drawCover(pdf, font, bold, snapshot, fetchBytes) {
   flow.gap(8)
 
   // --- Two-column info grid ---
+  // D-CERTPKG-19: a product lot is one lot, an assembly lot. Its Lot Number is
+  // labelled Assembly Lot Number here and is not printed a second time below.
+  // Work-order packages: Lot Number (the FLN) here, Assembly Lot Number (s) below.
+  const isProductLot = snapshot.scope?.kind === 'product_lot'
   flow.fieldGrid([
     ['Customer', val(a.customer), 'Assy Part Number', val(a.assy_part_number)],
-    ['PO Number', val(a.po_number), 'Drawing Rev', val(a.drawing_revision)],
+    ['PO Number', val(a.po_number), 'Drawing Rev', val(fd.drawing_revision ?? a.drawing_revision)],
     ['Part # Ordered', val(a.part_number), 'TSO-C148', val(p.tso_c148)],
     ['Qty Shipped', val(fd.quantity_shipped ?? a.good_qty), 'Conflict Minerals', yesNo(p.conflict_minerals)],
-    ['Lot Number', val(fd.lot_number ?? a.finishing_lot_number), 'RoHS', yesNo(p.rohs_compliant)],
+    [isProductLot ? 'Assembly Lot Number' : 'Lot Number', val(fd.lot_number ?? a.finishing_lot_number ?? a.lot_number), 'RoHS', yesNo(p.rohs_compliant)],
     ['Assy Country', val(p.assy_country_of_origin), 'Cert Pkg Emailed To', val(fd.emailed_to)],
   ])
   flow.gap(6)
 
-  // --- TSO equivalents row ---
-  flow.fieldGrid([
-    ['Camloc Equivalent', val(p.camloc_equivalent), 'Monadnock Equivalent', val(p.monadnock_equivalent)],
-  ])
-  flow.gap(6)
-
-  // --- Assembly Lot / Plating / NADCAP / Primer block ---
+  // --- TSO equivalents / Assembly Lot / NADCAP block ---
   // Assembly Lot Number(s) is a form_data entry (manually entered until the
   // assembly module writes work_order_assemblies.assembly_lot_number, which is
-  // what prefills it). The live assembly lots remain the fallback.
+  // what prefills it). The live assembly lots remain the fallback. D-CERTPKG-19: a
+  // product lot has no row here — its one lot is the Assembly Lot Number above.
+  // D-CERTPKG-18: the Primer cell is gone, and the Camloc row joins this grid, so
+  // the cover keeps the room the Notes row takes and still ends on one page.
   const assemblyLots = (a.assemblies || []).map((x) => x.assembly_lot_number).filter(Boolean).join(', ')
   flow.fieldGrid([
-    ['Assembly Lot Number (s)', val(fd.assembly_lot_number || assemblyLots), 'Primer', val(p.primer)],
+    ['Camloc Equivalent', val(p.camloc_equivalent), 'Monadnock Equivalent', val(p.monadnock_equivalent)],
+    ...(isProductLot ? [] : [['Assembly Lot Number (s)', val(fd.assembly_lot_number || assemblyLots), '', '']]),
     ['NADCAP Plating', yesNo(p.nadcap_plating), 'NADCAP Heat Treat', yesNo(p.nadcap_heat_treat)],
   ])
   flow.gap(8)
@@ -256,7 +257,7 @@ async function drawCover(pdf, font, bold, snapshot, fetchBytes) {
     { title: 'Description', w: 0.30 },
     { title: 'Component Origin', w: 0.16 },
     { title: 'Final Lot #', w: 0.18 },
-    { title: 'Production Lot #', w: 0.18 },
+    { title: 'Production Lot(s) #', w: 0.18 },
     { title: 'Material Lot # / Heat', w: 0.18 },
   ]
   const overrides = fd.material_lot_overrides || {}
@@ -269,15 +270,26 @@ async function drawCover(pdf, font, bold, snapshot, fetchBytes) {
     if (lot && heat) return `${lot} / ${heat}`
     return lot || heat
   }
+  // D-CERTPKG-15: a product-lot package carries its Final / Production lot cells as
+  // entries (form_data.final_lot_overrides / production_lot_overrides). Work-order
+  // packages have neither map, so they print the traced lots exactly as before.
+  const finalEntries = fd.final_lot_overrides || {}
+  const productionEntries = fd.production_lot_overrides || {}
+  const lotCell = (entry, traced) => (entry != null ? String(entry).trim() : (traced || []).join(', ')) || '—'
   const compRows = (a.components || []).map((c) => [
     `${c.part_number}${c.description ? ' — ' + c.description : ''}`,
     val(c.component_origin),
-    (c.final_lots || []).join(', ') || '—',
-    (c.production_lots || []).join(', ') || '—',
+    lotCell(finalEntries[c.part_number], c.final_lots),
+    lotCell(productionEntries[c.part_number], c.production_lots),
     val(lotHeat(c)),
   ])
   if (compRows.length === 0) compRows.push(['—', '—', '—', '—', '—'])
   flow.table(compCols, compRows)
+  flow.gap(8)
+
+  // --- Notes (D-CERTPKG-18): the Part Profile's Notes, as entered on the draft. One
+  // labelled row, so the cover still ends on one page with the signature block.
+  flow.fieldGrid([['Notes', val(String(p.notes ?? '').trim())]], { widths: [0.18, 0.82] })
   flow.gap(8)
 
   // --- Lot Assembly Test row ---
@@ -312,7 +324,11 @@ async function drawCover(pdf, font, bold, snapshot, fetchBytes) {
   flow.gap(14)
 
   // --- Approved Signatory block ---
-  flow.ensure(80)
+  // D-CERTPKG-18: the block (rule, heading, signature, name, title, date)
+  // is 104pt and is kept together on one page. It may use the page down to just
+  // above the footer line; the name, title and date are drawn as one unit below.
+  const SIG_BLOCK_H = 104
+  if (flow.y - SIG_BLOCK_H < MARGIN + 6) flow.addPage()
   flow.hline(GRAY, 0.5)
   flow.gap(6)
   flow.text('Approved Signatory:', { size: 9, f: bold, gapAfter: 2 })
@@ -328,23 +344,19 @@ async function drawCover(pdf, font, bold, snapshot, fetchBytes) {
       }
     } catch { /* fall through to typed name only */ }
   }
-  // stamp image (to the right of the signature)
-  if (sign.stamp_image_path && fetchBytes) {
-    try {
-      const bytes = await fetchBytes(sign.stamp_image_path)
-      const img = await embedImage(pdf, bytes)
-      if (img) {
-        const sw = 70, sh = Math.min(56, (img.height / img.width) * sw)
-        flow.page.drawImage(img, { x: flow.right - sw, y: sigTop - sh, width: sw, height: sh })
-      }
-    } catch { /* stamp optional */ }
-  }
+  // D-CERTPKG-20: no stamp is drawn, even when one is stored for the approver.
   flow.y = sigTop - 48
   flow.page.drawLine({ start: { x: flow.left, y: flow.y }, end: { x: flow.left + 220, y: flow.y }, thickness: 0.5, color: BLACK })
   flow.gap(2)
-  flow.text(sign.approver_name || '', { size: 9, f: bold, gapAfter: 1 })
-  flow.text(sign.title || 'Quality Engineer', { size: 8, color: GRAY, gapAfter: 1 })
-  flow.text(`Date: ${sign.approved_date ? new Date(sign.approved_date).toLocaleDateString() : '-'}`, { size: 8, color: GRAY, gapAfter: 2 })
+  let lineY = flow.y
+  const signLine = (txt, size, f, color, gapAfter) => {
+    flow.page.drawText(safe(txt), { x: flow.left, y: lineY - size, size, font: f, color })
+    lineY -= size + 2 + gapAfter
+  }
+  signLine(sign.approver_name || '', 9, bold, BLACK, 1)
+  signLine(sign.title || 'Quality Engineer', 8, font, GRAY, 1)
+  signLine(`Date: ${sign.approved_date ? new Date(sign.approved_date).toLocaleDateString() : '-'}`, 8, font, GRAY, 2)
+  flow.y = lineY
 
   // --- Footer ---
   const genDate = sign.approved_date ? new Date(sign.approved_date).toLocaleString() : ''

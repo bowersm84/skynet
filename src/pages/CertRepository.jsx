@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from 'react'
+import { useState, useEffect, useCallback, useRef, useMemo } from 'react'
 import {
   Search, FileText, Link2, Upload, Trash2, Check, ChevronRight, ChevronDown,
   Package, Cpu, Loader2, Plus, X, ArrowRight, GitBranch, ShieldCheck, ExternalLink,
@@ -14,19 +14,20 @@ import {
   searchLot,
   getComponentLotsForPart,
   createComponentLot,
-  linkLotToWorkOrder,
-  unlinkLotFromWorkOrder,
   uploadLotDocument,
   deleteLotDocument,
   findJobByLotNumber,
-  linkJobToWorkOrder,
-  unlinkJobFromWorkOrder,
-  uploadWorkOrderComponentDocument,
-  deleteWorkOrderComponentDocument,
 } from '../lib/certRepository'
 import {
   buildPackageDataset,
+  buildDatasetForPackage,
+  buildProductLotPackageDataset,
+  draftFormState,
+  productLotDraftEntries,
+  missingProductLotQuantities,
   createDraftPackage,
+  createProductLotDraftPackage,
+  regenerateProductLotPackage,
   updateDraftPackage,
   deleteDraftPackage,
   listPackages,
@@ -42,6 +43,16 @@ import {
   PROFILE_BOOLEAN_FIELDS,
   PROFILE_TEXT_FIELDS,
 } from '../lib/certPackage'
+import {
+  scopeNoun,
+  linkLotToScope,
+  unlinkLotFromScope,
+  linkJobToScope,
+  unlinkJobFromScope,
+  uploadScopeDocument,
+  deleteScopeDocument,
+} from '../lib/certProductLots'
+import ProductLotView, { ProductLotHeader, ProductLotComponentLots } from '../components/certrepo/ProductLotView'
 
 // component_lot_documents.document_type CHECK values + labels
 const DOC_TYPES = [
@@ -54,7 +65,13 @@ const DOC_TYPES = [
 ]
 const docTypeLabel = (v) => DOC_TYPES.find((d) => d.value === v)?.label || v
 
-const fmtDate = (d) => (d ? new Date(d).toLocaleDateString() : '—')
+// D-CERT-19: a date-only value (YYYY-MM-DD, e.g. a lot's received date) is shown as
+// that calendar day. new Date('2026-07-23') is UTC midnight, the day before in US time.
+const fmtDate = (d) => {
+  if (!d) return '—'
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(d))
+  return (m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : new Date(d)).toLocaleDateString()
+}
 
 // Open an S3-backed document via a signed URL (matches the app-wide pattern).
 async function openDoc(filePath) {
@@ -70,7 +87,7 @@ async function openDoc(filePath) {
 
 export default function CertRepository({ profile }) {
   const canWrite = hasRole(profile, 'admin', 'compliance')
-  const [view, setView] = useState('wo') // 'wo' | 'lot'
+  const [view, setView] = useState('wo') // 'wo' | 'product' | 'lot'
   const [showSignature, setShowSignature] = useState(false)
 
   return (
@@ -82,7 +99,7 @@ export default function CertRepository({ profile }) {
             Cert Repository
           </h1>
           <p className="text-gray-500 text-sm mt-1">
-            Traceability &amp; certification records — chain of custody by work order and by lot.
+            Traceability &amp; certification records — chain of custody by work order, by product lot and by lot.
             {!canWrite && <span className="ml-1 text-gray-600">(read-only)</span>}
           </p>
         </div>
@@ -91,7 +108,7 @@ export default function CertRepository({ profile }) {
             <button
               onClick={() => setShowSignature(true)}
               className="inline-flex items-center gap-1.5 px-3 py-2 bg-gray-800 hover:bg-gray-700 border border-gray-700 rounded-lg text-sm text-gray-200"
-              title="Upload or replace your certification signature & stamp"
+              title="Upload or replace your certification signature"
             >
               <FileSignature size={16} /> My Signature
             </button>
@@ -102,6 +119,13 @@ export default function CertRepository({ profile }) {
               className={`px-4 py-2 text-sm font-medium transition-colors ${view === 'wo' ? 'bg-skynet-accent text-white' : 'bg-gray-800 text-gray-400 hover:text-white'}`}
             >
               Work Order
+            </button>
+            <button
+              onClick={() => setView('product')}
+              className={`px-4 py-2 text-sm font-medium transition-colors ${view === 'product' ? 'bg-skynet-accent text-white' : 'bg-gray-800 text-gray-400 hover:text-white'}`}
+              title="A product and lot with no work order — an outsourced or purchased lot"
+            >
+              Product Lot
             </button>
             <button
               onClick={() => setView('lot')}
@@ -115,9 +139,9 @@ export default function CertRepository({ profile }) {
 
       {showSignature && <SignatureModal profile={profile} onClose={() => setShowSignature(false)} />}
 
-      {view === 'wo'
-        ? <WorkOrderView canWrite={canWrite} profile={profile} />
-        : <LotSearchView canWrite={canWrite} profile={profile} />}
+      {view === 'wo' && <WorkOrderView canWrite={canWrite} profile={profile} />}
+      {view === 'product' && <ProductLotView canWrite={canWrite} profile={profile} renderReport={renderProductLotReport} />}
+      {view === 'lot' && <LotSearchView canWrite={canWrite} profile={profile} />}
     </div>
   )
 }
@@ -245,9 +269,54 @@ function TraceabilityReport({ trace, canWrite, profile, onChanged }) {
   const [pkgRefresh, setPkgRefresh] = useState(0)
   const bumpPkgs = () => setPkgRefresh((n) => n + 1)
 
+  // D-CERT-14: the scope this report belongs to — a work order, or a product-lot cert
+  // record (a product + lot with no work order and no job). Every link, upload and
+  // package call below takes it.
+  const scope = useMemo(() => header.scope || { kind: 'work_order', id: header.id }, [header])
+  const isProductLot = scope.kind === 'product_lot'
+  const [building, setBuilding] = useState(false)
+  const [buildError, setBuildError] = useState('')
+
+  // A product lot has no job to pick, so Build goes straight to one draft (D-CERTPKG-14).
+  const buildProductLotDraft = async () => {
+    setBuilding(true); setBuildError('')
+    try {
+      const ds = await buildProductLotPackageDataset(scope.id)
+      if (!ds) throw new Error('Could not assemble package data for this product lot.')
+      const { data, error } = await createProductLotDraftPackage({
+        productLotId: scope.id,
+        partId: ds.partId,
+        partNumber: ds.partNumber,
+        lotNumber: ds.lotNumber,
+        // D-CERTPKG-16: the two quantities are stored blank, so they follow the record.
+        formData: productLotDraftEntries(ds.entryDefaults, ds.autoFields.good_qty),
+      }, profile?.id)
+      if (error) throw error
+      bumpPkgs()
+      setDraftPkg(data)
+    } catch (err) {
+      setBuildError('Build failed: ' + (err.message || err))
+    } finally {
+      setBuilding(false)
+    }
+  }
+
   return (
     <div className="space-y-6">
       {/* Header block */}
+      {isProductLot ? (
+        <ProductLotHeader
+          header={header}
+          componentCount={components.length}
+          canWrite={canWrite}
+          profile={profile}
+          pill={<CertPackagePill certStatus={certStatus} />}
+          onBuild={buildProductLotDraft}
+          building={building}
+          buildError={buildError}
+          onChanged={onChanged}
+        />
+      ) : (
       <div className="bg-gray-900 border border-gray-800 rounded-xl p-5">
         <div className="flex items-start justify-between flex-wrap gap-3">
           <div>
@@ -304,6 +373,7 @@ function TraceabilityReport({ trace, canWrite, profile, onChanged }) {
           </div>
         )}
       </div>
+      )}
 
       {/* Traceability table — one row per BOM component, expandable per source */}
       <div>
@@ -319,15 +389,21 @@ function TraceabilityReport({ trace, canWrite, profile, onChanged }) {
                 <th className="text-left px-3 py-2 font-medium">PLN</th>
                 <th className="text-left px-3 py-2 font-medium">FLN</th>
                 <th className="text-left px-3 py-2 font-medium">Vendor Process Lots</th>
-                <th className="text-right px-3 py-2 font-medium">Qty</th>
                 <th className="text-center px-3 py-2 font-medium">Docs</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-800">
               {components.length === 0 && (
-                <tr><td colSpan={9} className="px-3 py-6 text-center text-gray-500">No components on this work order.</td></tr>
+                <tr><td colSpan={8} className="px-3 py-6 text-center text-gray-500">No components on this {scopeNoun(scope)}.</td></tr>
               )}
-              {components.map((c) => <ComponentRow key={c.key} c={c} status={statusByPart[c.part_id]} />)}
+              {components.map((c) => (
+                <ComponentRow
+                  key={c.key}
+                  c={c}
+                  status={statusByPart[c.part_id]}
+                  chain={isProductLot ? lotChain(c.sources) : null}
+                />
+              ))}
             </tbody>
           </table>
         </div>
@@ -337,6 +413,9 @@ function TraceabilityReport({ trace, canWrite, profile, onChanged }) {
       <div>
         <h2 className="text-sm font-semibold text-gray-300 uppercase tracking-wide mb-2">Documents</h2>
         <div className="space-y-3">
+          {isProductLot && (
+            <ProductDocsPanel header={header} scope={scope} canWrite={canWrite} profile={profile} onChanged={onChanged} />
+          )}
           {components.map((c) => (
             <ComponentDocGroup
               key={c.key}
@@ -344,7 +423,7 @@ function TraceabilityReport({ trace, canWrite, profile, onChanged }) {
               status={statusByPart[c.part_id]}
               canWrite={canWrite}
               profile={profile}
-              workOrderId={header.id}
+              scope={scope}
               onChanged={onChanged}
             />
           ))}
@@ -353,7 +432,7 @@ function TraceabilityReport({ trace, canWrite, profile, onChanged }) {
 
       {/* Cert Packages — permanent per-job package log */}
       <CertPackagesSection
-        workOrderId={header.id}
+        scope={scope}
         canWrite={canWrite}
         profile={profile}
         refreshKey={pkgRefresh}
@@ -378,6 +457,61 @@ function TraceabilityReport({ trace, canWrite, profile, onChanged }) {
           onSaved={() => { bumpPkgs() }}
           onApproved={() => { setDraftPkg(null); bumpPkgs() }}
         />
+      )}
+    </div>
+  )
+}
+
+// D-CERT-14: the Product Lot view lives in its own file and is handed the shared
+// report, so a product lot and a work order render through the same component.
+function renderProductLotReport({ trace, canWrite, profile, onChanged }) {
+  return <TraceabilityReport trace={trace} canWrite={canWrite} profile={profile} onChanged={onChanged} />
+}
+
+// D-CERT-15: documents that belong to the product itself on a product-lot record —
+// the drawing set, the lot test record, a process cert with no component line.
+// Stored with no part_id; they lead the package's document list.
+function ProductDocsPanel({ header, scope, canWrite, profile, onChanged }) {
+  const [open, setOpen] = useState(true)
+  const [adding, setAdding] = useState(false)
+  const docs = header.productDocs || []
+  // AdditionalDocsList / AdditionalDocForm work on a component line; the product is
+  // handed to them as a line with no part_id.
+  const line = { part_id: null, part_number: header.part?.part_number || 'the product', additionalDocs: docs }
+
+  return (
+    <div className="border border-gray-800 rounded-lg overflow-hidden">
+      <button onClick={() => setOpen((o) => !o)} className="w-full flex items-center justify-between px-4 py-3 bg-gray-900 hover:bg-gray-800/60 transition-colors">
+        <div className="flex items-center gap-2 text-left">
+          {open ? <ChevronDown size={16} className="text-gray-500" /> : <ChevronRight size={16} className="text-gray-500" />}
+          <FileText size={15} className="text-skynet-accent" />
+          <span className="text-white font-medium">{header.part?.part_number}</span>
+          <span className="text-gray-500 text-sm">Product documents — drawing, test records, process certs</span>
+        </div>
+        <span className="text-xs text-gray-500">{docs.length} doc{docs.length === 1 ? '' : 's'}</span>
+      </button>
+
+      {open && (
+        <div className="px-4 py-3 border-t border-gray-800 space-y-3">
+          {docs.length === 0 && (
+            <div className="text-sm text-gray-600">No product documents yet.</div>
+          )}
+          <AdditionalDocsList c={line} scope={scope} canWrite={canWrite} onChanged={onChanged} title="Product Documents" />
+          {canWrite && !adding && (
+            <button onClick={() => setAdding(true)} className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-gray-800 hover:bg-gray-700 border border-gray-700 rounded-lg text-sm text-gray-200">
+              <FilePlus size={14} /> Add Product Documents
+            </button>
+          )}
+          {canWrite && adding && (
+            <AdditionalDocForm
+              c={line}
+              scope={scope}
+              profile={profile}
+              onClose={() => setAdding(false)}
+              onUploaded={() => { setAdding(false); onChanged() }}
+            />
+          )}
+        </div>
       )}
     </div>
   )
@@ -497,7 +631,6 @@ function SourceDetailCells({ s }) {
             ))
           : dash}
       </td>
-      <td className="px-3 py-2 text-right">{s.qty ?? '—'}</td>
       <td className="px-3 py-2 text-center whitespace-nowrap">
         <span className={`inline-flex items-center gap-1 ${s.hasDocs ? 'text-skynet-green' : 'text-gray-500'}`}>
           {s.hasDocs && <Check size={13} />}{s.docCount}
@@ -507,9 +640,60 @@ function SourceDetailCells({ s }) {
   )
 }
 
+// D-CERT-17: on a product lot, a component's linked lots that form one chain — a
+// receipt lot and the lot processed from it (plated, passivated…), each lot's parent
+// being the one before — are the same pieces at two steps. Returns them receipt
+// first, or null when the sources are anything else: one source, a job among them,
+// or lots that are not one unbroken chain.
+function lotChain(sources) {
+  const lots = sources || []
+  if (lots.length < 2 || lots.some((s) => s.kind !== 'lot')) return null
+  const numbers = new Set(lots.map((s) => s.lot_number))
+  if (numbers.size !== lots.length) return null
+  const roots = lots.filter((s) => !s.parent_lot_number || !numbers.has(s.parent_lot_number))
+  if (roots.length !== 1) return null
+  const chain = [roots[0]]
+  while (chain.length < lots.length) {
+    const prev = chain[chain.length - 1]
+    const next = lots.filter((s) => s.parent_lot_number === prev.lot_number)
+    if (next.length !== 1) return null
+    chain.push(next[0])
+  }
+  return chain
+}
+
+// D-CERT-17: the detail cells of a chain, shown as one line the way a machined job
+// shows its material lot and vendor process lots: the receipt lot under Material +
+// Heat/Lot #, each later lot under Vendor Process Lots with its process and vendor.
+function ChainDetailCells({ chain, c }) {
+  const dash = <span className="text-gray-600">—</span>
+  return (
+    <>
+      <td className="px-3 py-2"><span className="font-mono text-gray-200">{chain[0].lot_number}</span></td>
+      <td className="px-3 py-2 font-mono text-xs">{dash}</td>
+      <td className="px-3 py-2 font-mono text-xs">{dash}</td>
+      <td className="px-3 py-2 text-xs">
+        {chain.slice(1).map((s) => (
+          <div key={s.key} className="whitespace-nowrap">
+            <span className="text-gray-400">{s.process_description || 'Processed'}</span>
+            {s.vendor && <span className="text-gray-500"> · {s.vendor}</span>}
+            <span className="text-gray-200 font-mono"> · {s.lot_number}</span>
+          </div>
+        ))}
+      </td>
+      <td className="px-3 py-2 text-center whitespace-nowrap">
+        <span className={`inline-flex items-center gap-1 ${c.docsComplete ? 'text-skynet-green' : 'text-gray-400'}`}>
+          {c.docsComplete && <Check size={13} />}{c.documentedSourceCount}/{c.sourceCount}
+        </span>
+      </td>
+    </>
+  )
+}
+
 // One BOM component = a main row (aggregate when multi-source, inline when
-// single) + expandable per-source sub-rows.
-function ComponentRow({ c, status }) {
+// single, or one line for a product lot's lot chain — D-CERT-17) + expandable
+// per-source sub-rows.
+function ComponentRow({ c, status, chain = null }) {
   const [open, setOpen] = useState(false)
   const multi = c.sourceCount > 1
   const sole = c.sourceCount === 1 ? c.sources[0] : null
@@ -531,7 +715,14 @@ function ComponentRow({ c, status }) {
           </div>
         </td>
         <td className="px-3 py-2 text-gray-400 max-w-[220px] truncate" title={c.description}>{c.description || '—'}</td>
-        {sole ? (
+        {chain ? (
+          <>
+            <td className="px-3 py-2 whitespace-nowrap">
+              <span className="flex items-center gap-2"><SourceLabel s={chain[0]} /><SourceChip c={c} /></span>
+            </td>
+            <ChainDetailCells chain={chain} c={c} />
+          </>
+        ) : sole ? (
           <>
             <td className="px-3 py-2 whitespace-nowrap">
               <span className="flex items-center gap-2"><SourceLabel s={sole} /><SourceChip c={c} /></span>
@@ -547,7 +738,6 @@ function ComponentRow({ c, status }) {
             <td className="px-3 py-2"><span className="text-gray-600">—</span></td>
             <td className="px-3 py-2"><span className="text-gray-600">—</span></td>
             <td className="px-3 py-2"><span className="text-gray-600">—</span></td>
-            <td className="px-3 py-2 text-right">{c.aggregateQty || (c.sourceCount ? 0 : '—')}</td>
             <td className="px-3 py-2 text-center whitespace-nowrap">
               {c.sourceCount === 0
                 ? <span className="text-gray-600">—</span>
@@ -633,7 +823,7 @@ function JobDocs({ docs }) {
 // ---------------------------------------------------------------------------
 // Per-component document section (collapsible) — sources grouped inside
 // ---------------------------------------------------------------------------
-function ComponentDocGroup({ c, status, canWrite, profile, workOrderId, onChanged }) {
+function ComponentDocGroup({ c, status, canWrite, profile, scope, onChanged }) {
   const [open, setOpen] = useState(false)
   const [addingDoc, setAddingDoc] = useState(false)
   const isPurchased = c.part_type === 'purchased'
@@ -674,19 +864,19 @@ function ComponentDocGroup({ c, status, canWrite, profile, workOrderId, onChange
           )}
           {c.sources.map((s) => (
             s.kind === 'job'
-              ? <JobSourceBlock key={s.key} s={s} canWrite={canWrite} onChanged={onChanged} />
-              : <LotCard key={s.key} lot={s} canWrite={canWrite} profile={profile} workOrderId={workOrderId} onChanged={onChanged} />
+              ? <JobSourceBlock key={s.key} s={s} scope={scope} canWrite={canWrite} onChanged={onChanged} />
+              : <LotCard key={s.key} lot={s} canWrite={canWrite} profile={profile} scope={scope} onChanged={onChanged} />
           ))}
 
-          <AdditionalDocsList c={c} canWrite={canWrite} onChanged={onChanged} />
+          <AdditionalDocsList c={c} scope={scope} canWrite={canWrite} onChanged={onChanged} />
 
           {canWrite && (
-            <ComponentLinkArea c={c} profile={profile} workOrderId={workOrderId} onChanged={onChanged} extra={addDocButton} />
+            <ComponentLinkArea c={c} profile={profile} scope={scope} onChanged={onChanged} extra={addDocButton} />
           )}
           {canWrite && addingDoc && (
             <AdditionalDocForm
               c={c}
-              workOrderId={workOrderId}
+              scope={scope}
               profile={profile}
               onClose={() => setAddingDoc(false)}
               onUploaded={() => { setAddingDoc(false); onChanged() }}
@@ -700,16 +890,16 @@ function ComponentDocGroup({ c, status, canWrite, profile, workOrderId, onChange
 
 // D-CERT-13: supplementary documents on one component line of this work order —
 // not tied to a job or a lot. Deletable by compliance/admin.
-function AdditionalDocsList({ c, canWrite, onChanged }) {
+function AdditionalDocsList({ c, scope, canWrite, onChanged, title = 'Additional Documents' }) {
   const docs = c.additionalDocs || []
   const handleDelete = async (d) => {
-    if (!confirm(`Remove "${d.file_name}" from ${c.part_number} on this work order?`)) return
-    const { error } = await deleteWorkOrderComponentDocument(d.id, d.file_path)
+    if (!confirm(`Remove "${d.file_name}" from ${c.part_number} on this ${scopeNoun(scope)}?`)) return
+    const { error } = await deleteScopeDocument(scope, d.id, d.file_path)
     if (error) { alert('Delete failed: ' + error.message); return }
     onChanged()
   }
   return (
-    <DocSection title="Additional Documents" count={docs.length}>
+    <DocSection title={title} count={docs.length}>
       {docs.map((d) => (
         <DocLink
           key={d.id}
@@ -725,7 +915,7 @@ function AdditionalDocsList({ c, canWrite, onChanged }) {
 
 // D-CERT-13: upload one or more supplementary documents onto a component line.
 // One type + optional note applies to every file in the batch.
-function AdditionalDocForm({ c, workOrderId, profile, onClose, onUploaded }) {
+function AdditionalDocForm({ c, scope, profile, onClose, onUploaded }) {
   const [files, setFiles] = useState([])
   const [docType, setDocType] = useState('other')
   const [notes, setNotes] = useState('')
@@ -737,7 +927,7 @@ function AdditionalDocForm({ c, workOrderId, profile, onClose, onUploaded }) {
     const failed = []
     for (const f of files) {
       try {
-        const { error } = await uploadWorkOrderComponentDocument(workOrderId, c.part_id, f, docType, notes.trim() || null, profile?.id)
+        const { error } = await uploadScopeDocument(scope, c.part_id, f, docType, notes.trim() || null, profile?.id)
         if (error) throw error
       } catch (err) {
         failed.push(`${f.name}: ${err.message || err}`)
@@ -752,7 +942,7 @@ function AdditionalDocForm({ c, workOrderId, profile, onClose, onUploaded }) {
     <div className="bg-gray-800/40 border border-gray-800 rounded-lg p-3 space-y-2">
       <div className="flex items-center justify-between gap-2">
         <div className="text-sm text-gray-200 inline-flex items-center gap-1.5">
-          <FilePlus size={14} className="text-sky-300" /> Add documents to {c.part_number} on this work order
+          <FilePlus size={14} className="text-sky-300" /> Add documents to {c.part_number} on this {scopeNoun(scope)}
         </div>
         <button onClick={onClose} disabled={uploading} className="text-gray-500 hover:text-white disabled:opacity-50"><X size={14} /></button>
       </div>
@@ -778,7 +968,7 @@ function AdditionalDocForm({ c, workOrderId, profile, onClose, onUploaded }) {
         </button>
       </div>
       <div className="text-xs text-gray-500">
-        Applies to this work order only. Included in cert packages built for it; does not change the component's documented status.
+        Applies to this {scopeNoun(scope)} only. Included in cert packages built for it; does not change the component's documented status.
       </div>
     </div>
   )
@@ -793,10 +983,11 @@ function JobLotPiece({ values, colorClass }) {
 }
 
 // A job source's read-only doc chain, with a header (+ linked/unlink controls).
-function JobSourceBlock({ s, canWrite, onChanged }) {
+function JobSourceBlock({ s, scope, canWrite, onChanged }) {
   const handleUnlink = async () => {
-    if (!confirm(`Unlink job ${s.job_number} (from ${s.linked_from_wo || 'another WO'}) from this cert package?`)) return
-    const { error } = await unlinkJobFromWorkOrder(s.link_id)
+    const from = s.linked_from_wo || (scope?.kind === 'product_lot' ? 'a standalone job' : 'another WO')
+    if (!confirm(`Unlink job ${s.job_number} (from ${from}) from this cert package?`)) return
+    const { error } = await unlinkJobFromScope(scope, s.link_id)
     if (error) { alert('Unlink failed: ' + error.message); return }
     onChanged()
   }
@@ -827,7 +1018,7 @@ function JobSourceBlock({ s, canWrite, onChanged }) {
 
 // Link controls that appear on every component. Purchased → lot linking only.
 // Manufactured → "Link SkyNet Job" (cross-WO) + "Manual Lot Record" (legacy).
-function ComponentLinkArea({ c, profile, workOrderId, onChanged, extra = null }) {
+function ComponentLinkArea({ c, profile, scope, onChanged, extra = null }) {
   const linkedLotIds = c.sources.filter((s) => s.kind === 'lot').map((s) => s.lot_id)
 
   if (c.part_type === 'purchased') {
@@ -835,7 +1026,7 @@ function ComponentLinkArea({ c, profile, workOrderId, onChanged, extra = null })
       <LotLinkerToggle
         partId={c.part_id}
         partNumber={c.part_number}
-        workOrderId={workOrderId}
+        scope={scope}
         profile={profile}
         linkedLotIds={linkedLotIds}
         onChanged={onChanged}
@@ -847,7 +1038,7 @@ function ComponentLinkArea({ c, profile, workOrderId, onChanged, extra = null })
     <ManufacturedLinkPanel
       c={c}
       profile={profile}
-      workOrderId={workOrderId}
+      scope={scope}
       linkedLotIds={linkedLotIds}
       onChanged={onChanged}
       extra={extra}
@@ -855,14 +1046,14 @@ function ComponentLinkArea({ c, profile, workOrderId, onChanged, extra = null })
   )
 }
 
-function LotLinkerToggle({ partId, partNumber, workOrderId, profile, linkedLotIds, onChanged, label = 'Link Lot', legacy = false, extra = null }) {
+function LotLinkerToggle({ partId, partNumber, scope, profile, linkedLotIds, onChanged, label = 'Link Lot', legacy = false, extra = null }) {
   const [show, setShow] = useState(false)
   if (show) {
     return (
       <LotLinker
         partId={partId}
         partNumber={partNumber}
-        workOrderId={workOrderId}
+        scope={scope}
         profile={profile}
         linkedLotIds={linkedLotIds}
         legacy={legacy}
@@ -882,14 +1073,17 @@ function LotLinkerToggle({ partId, partNumber, workOrderId, profile, linkedLotId
 }
 
 // Manufactured component: two sourcing paths.
-function ManufacturedLinkPanel({ c, profile, workOrderId, linkedLotIds, onChanged, extra = null }) {
+function ManufacturedLinkPanel({ c, profile, scope, linkedLotIds, onChanged, extra = null }) {
   const [mode, setMode] = useState(null) // null | 'job' | 'lot'
+  // On a product lot a part typed "manufactured" may simply have been bought this
+  // time, so its lot path is the ordinary receive / link flow, not the legacy record.
+  const purchasedLotFlow = scope?.kind === 'product_lot'
 
   if (mode === 'job') {
     return (
       <JobLinker
         component={c}
-        workOrderId={workOrderId}
+        scope={scope}
         profile={profile}
         onClose={() => setMode(null)}
         onLinked={() => { setMode(null); onChanged() }}
@@ -901,10 +1095,10 @@ function ManufacturedLinkPanel({ c, profile, workOrderId, linkedLotIds, onChange
       <LotLinker
         partId={c.part_id}
         partNumber={c.part_number}
-        workOrderId={workOrderId}
+        scope={scope}
         profile={profile}
         linkedLotIds={linkedLotIds}
-        legacy
+        legacy={!purchasedLotFlow}
         onClose={() => setMode(null)}
         onLinked={() => { setMode(null); onChanged() }}
       />
@@ -916,7 +1110,7 @@ function ManufacturedLinkPanel({ c, profile, workOrderId, linkedLotIds, onChange
         <Link2 size={14} /> Link SkyNet Job
       </button>
       <button onClick={() => setMode('lot')} className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-gray-800 hover:bg-gray-700 border border-gray-700 rounded-lg text-sm text-gray-200">
-        <ClipboardList size={14} /> Manual Lot Record
+        <ClipboardList size={14} /> {purchasedLotFlow ? 'Link Lot' : 'Manual Lot Record'}
       </button>
       {extra}
     </div>
@@ -924,7 +1118,7 @@ function ManufacturedLinkPanel({ c, profile, workOrderId, linkedLotIds, onChange
 }
 
 // Search a job by lot number, confirm, and link it into this WO's cert package.
-function JobLinker({ component, workOrderId, profile, onClose, onLinked }) {
+function JobLinker({ component, scope, profile, onClose, onLinked }) {
   const [term, setTerm] = useState('')
   const [results, setResults] = useState(null)
   const [searching, setSearching] = useState(false)
@@ -945,7 +1139,7 @@ function JobLinker({ component, workOrderId, profile, onClose, onLinked }) {
   const doLink = async (jobId) => {
     setBusy(true); setError('')
     try {
-      const { error } = await linkJobToWorkOrder(workOrderId, jobId, null, profile?.id)
+      const { error } = await linkJobToScope(scope, jobId, null, profile?.id)
       if (error && !String(error.message).includes('duplicate')) throw error
       onLinked()
     } catch (err) {
@@ -1012,14 +1206,14 @@ function JobLinker({ component, workOrderId, profile, onClose, onLinked }) {
   )
 }
 
-function LotCard({ lot, canWrite, profile, workOrderId, onChanged }) {
+function LotCard({ lot, canWrite, profile, scope, onChanged }) {
   const [uploading, setUploading] = useState(false)
   const [file, setFile] = useState(null)
   const [docType, setDocType] = useState('coc')
 
   const handleUnlink = async () => {
-    if (!confirm(`Unlink lot ${lot.lot_number} from this work order? (The lot and its documents are kept.)`)) return
-    const { error } = await unlinkLotFromWorkOrder(workOrderId, lot.lot_id)
+    if (!confirm(`Unlink lot ${lot.lot_number} from this ${scopeNoun(scope)}? (The lot and its documents are kept.)`)) return
+    const { error } = await unlinkLotFromScope(scope, lot.lot_id)
     if (error) { alert('Unlink failed: ' + error.message); return }
     onChanged()
   }
@@ -1099,7 +1293,7 @@ function LotCard({ lot, canWrite, profile, workOrderId, onChanged }) {
 }
 
 // Link an existing lot OR receive a new one, then link it to the WO.
-function LotLinker({ partId, partNumber, workOrderId, profile, linkedLotIds, legacy = false, onClose, onLinked }) {
+function LotLinker({ partId, partNumber, scope, profile, linkedLotIds, legacy = false, onClose, onLinked }) {
   const [lots, setLots] = useState(null)
   const [search, setSearch] = useState('')
   const [busy, setBusy] = useState(false)
@@ -1118,7 +1312,7 @@ function LotLinker({ partId, partNumber, workOrderId, profile, linkedLotIds, leg
   const doLink = async (lotId) => {
     setBusy(true); setError('')
     try {
-      const { error } = await linkLotToWorkOrder(workOrderId, lotId, profile?.id)
+      const { error } = await linkLotToScope(scope, lotId, profile?.id)
       if (error && !String(error.message).includes('duplicate')) throw error
       onLinked()
     } catch (err) {
@@ -1271,6 +1465,7 @@ function LotSearchView({ canWrite, profile }) {
   const [result, setResult] = useState(null)
   const [searching, setSearching] = useState(false)
   const [jumpWoId, setJumpWoId] = useState(null)
+  const [jumpProductLotId, setJumpProductLotId] = useState(null)
 
   const run = async (e) => {
     e?.preventDefault()
@@ -1291,6 +1486,18 @@ function LotSearchView({ canWrite, profile }) {
           <ArrowRight size={14} className="rotate-180" /> Back to lot search
         </button>
         <WorkOrderView canWrite={canWrite} profile={profile} initialWoId={jumpWoId} />
+      </div>
+    )
+  }
+
+  // D-CERT-16: a product-lot hit opens that cert record the same way.
+  if (jumpProductLotId) {
+    return (
+      <div>
+        <button onClick={() => setJumpProductLotId(null)} className="text-gray-400 hover:text-white text-sm mb-3 flex items-center gap-1">
+          <ArrowRight size={14} className="rotate-180" /> Back to lot search
+        </button>
+        <ProductLotView canWrite={canWrite} profile={profile} initialProductLotId={jumpProductLotId} renderReport={renderProductLotReport} />
       </div>
     )
   }
@@ -1324,7 +1531,7 @@ function LotSearchView({ canWrite, profile }) {
             <div key={typeLabel}>
               <h3 className="text-xs font-semibold uppercase tracking-wide text-gray-400 mb-2">{typeLabel} ({hits.length})</h3>
               <div className="space-y-2">
-                {hits.map((h, i) => <LotHitCard key={i} hit={h} onJumpWO={setJumpWoId} />)}
+                {hits.map((h, i) => <LotHitCard key={i} hit={h} onJumpWO={setJumpWoId} onJumpProductLot={setJumpProductLotId} />)}
               </div>
             </div>
           ))}
@@ -1344,7 +1551,7 @@ function groupHits(hits) {
   return [...map.entries()]
 }
 
-function LotHitCard({ hit, onJumpWO }) {
+function LotHitCard({ hit, onJumpWO, onJumpProductLot }) {
   const isComponentLot = hit.type === 'component_lot'
   return (
     <div className="border border-gray-800 rounded-lg p-3 bg-gray-900">
@@ -1357,6 +1564,11 @@ function LotHitCard({ hit, onJumpWO }) {
         {hit.wo_number && (
           <button onClick={() => hit.work_order_id && onJumpWO(hit.work_order_id)} className="inline-flex items-center gap-1 text-sky-300 hover:text-sky-200 text-sm">
             {hit.wo_number} <ArrowRight size={13} />
+          </button>
+        )}
+        {hit.product_lot_id && (
+          <button onClick={() => onJumpProductLot?.(hit.product_lot_id)} className="inline-flex items-center gap-1 text-sky-300 hover:text-sky-200 text-sm">
+            Open product lot <ArrowRight size={13} />
           </button>
         )}
       </div>
@@ -1391,6 +1603,15 @@ function LotHitCard({ hit, onJumpWO }) {
               {hit.workOrders.map((w) => (
                 <button key={w.id} onClick={() => onJumpWO(w.id)} className="inline-flex items-center gap-1 px-2 py-1 bg-gray-800 hover:bg-gray-700 rounded text-xs text-sky-300">
                   {w.wo_number} <ArrowRight size={11} />
+                </button>
+              ))}
+            </div>
+          )}
+          {hit.productLots?.length > 0 && (
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {hit.productLots.map((p) => (
+                <button key={p.id} onClick={() => onJumpProductLot?.(p.id)} className="inline-flex items-center gap-1 px-2 py-1 bg-gray-800 hover:bg-gray-700 rounded text-xs text-sky-300">
+                  {p.part_number} · lot {p.lot_number} <ArrowRight size={11} />
                 </button>
               ))}
             </div>
@@ -1452,9 +1673,7 @@ function SignatureModal({ profile, onClose }) {
   const [loading, setLoading] = useState(true)
   const [title, setTitle] = useState('')
   const [sigFile, setSigFile] = useState(null)
-  const [stampFile, setStampFile] = useState(null)
   const [sigPreview, setSigPreview] = useState(null)
-  const [stampPreview, setStampPreview] = useState(null)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
 
@@ -1464,7 +1683,6 @@ function SignatureModal({ profile, onClose }) {
       setSig(s)
       setTitle(s?.title || '')
       if (s?.signature_image_path) setSigPreview(await getDocumentUrl(s.signature_image_path))
-      if (s?.stamp_image_path) setStampPreview(await getDocumentUrl(s.stamp_image_path))
       setLoading(false)
     })()
   }, [profile?.id])
@@ -1472,7 +1690,7 @@ function SignatureModal({ profile, onClose }) {
   const save = async () => {
     setSaving(true); setError('')
     try {
-      const { error } = await saveMySignature(profile?.id, { signatureFile: sigFile, stampFile, title })
+      const { error } = await saveMySignature(profile?.id, { signatureFile: sigFile, title })
       if (error) throw error
       onClose()
     } catch (err) {
@@ -1495,23 +1713,16 @@ function SignatureModal({ profile, onClose }) {
             <div className="flex items-center justify-center py-8 text-gray-500"><Loader2 size={20} className="animate-spin" /></div>
           ) : (
             <>
-              <p className="text-xs text-gray-500">Your signature and stamp are applied to cert packages you approve under your own login. Only you can edit your signature.</p>
+              <p className="text-xs text-gray-500">Your signature is applied to cert packages you approve under your own login. Only you can edit your signature.</p>
               {error && <div className="text-xs text-red-300 bg-red-900/20 border border-red-800/50 rounded p-2">{error}</div>}
               <div>
                 <label className="text-[10px] uppercase tracking-wide text-gray-500">Title (rendered under signature)</label>
                 <input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="e.g. Quality Manager" className={input} />
               </div>
-              <div className="grid grid-cols-2 gap-4">
-                <div>
-                  <label className="text-[10px] uppercase tracking-wide text-gray-500">Signature PNG</label>
-                  {sigPreview && <img src={sigPreview} alt="signature" className="mt-1 mb-1 h-12 bg-white rounded p-1 object-contain" />}
-                  <input type="file" accept="image/png,image/jpeg" onChange={(e) => setSigFile(e.target.files?.[0] || null)} className="text-xs text-gray-400 file:mr-2 file:px-2 file:py-1 file:bg-gray-700 file:text-white file:border-0 file:rounded file:cursor-pointer" />
-                </div>
-                <div>
-                  <label className="text-[10px] uppercase tracking-wide text-gray-500">Stamp PNG (optional)</label>
-                  {stampPreview && <img src={stampPreview} alt="stamp" className="mt-1 mb-1 h-12 bg-white rounded p-1 object-contain" />}
-                  <input type="file" accept="image/png,image/jpeg" onChange={(e) => setStampFile(e.target.files?.[0] || null)} className="text-xs text-gray-400 file:mr-2 file:px-2 file:py-1 file:bg-gray-700 file:text-white file:border-0 file:rounded file:cursor-pointer" />
-                </div>
+              <div>
+                <label className="text-[10px] uppercase tracking-wide text-gray-500">Signature PNG</label>
+                {sigPreview && <img src={sigPreview} alt="signature" className="mt-1 mb-1 h-12 bg-white rounded p-1 object-contain" />}
+                <input type="file" accept="image/png,image/jpeg" onChange={(e) => setSigFile(e.target.files?.[0] || null)} className="text-xs text-gray-400 file:mr-2 file:px-2 file:py-1 file:bg-gray-700 file:text-white file:border-0 file:rounded file:cursor-pointer" />
               </div>
             </>
           )}
@@ -1642,7 +1853,6 @@ const PROFILE_LABELS = {
   monadnock_equivalent: 'Monadnock Equivalent',
   nadcap_plating: 'NADCAP Plating',
   nadcap_heat_treat: 'NADCAP Heat Treat',
-  primer: 'Primer',
   assy_country_of_origin: 'Assy Country of Origin',
   notes: 'Notes',
 }
@@ -1675,10 +1885,10 @@ function DraftFormModal({ pkg, profile, onClose, onSaved, onApproved }) {
   const load = useCallback(async () => {
     const token = ++loadToken.current
     setLoading(true)
-    const dataset = await buildPackageDataset(pkg.work_order_id, pkg.job_id)
+    const dataset = await buildDatasetForPackage(pkg)
     if (token !== loadToken.current) return
     setDs(dataset)
-    setForm({ ...(dataset?.entryDefaults || {}), ...(pkg.form_data || {}) })
+    setForm(draftFormState(dataset, pkg.form_data))
     const p = dataset?.profileFields || {}
     setProf(p)
     setOrigins(p.component_origins || {})
@@ -1691,6 +1901,9 @@ function DraftFormModal({ pkg, profile, onClose, onSaved, onApproved }) {
   const setP = (k, v) => setProf((p) => ({ ...p, [k]: v }))
   const setMatOverride = (partNo, v) => setForm((f) => ({ ...f, material_lot_overrides: { ...(f.material_lot_overrides || {}), [partNo]: v } }))
   const setHeatOverride = (partNo, v) => setForm((f) => ({ ...f, heat_number_overrides: { ...(f.heat_number_overrides || {}), [partNo]: v } }))
+  // D-CERTPKG-15: a product-lot package enters the cover's lot cells per component.
+  const isProductLot = ds?.scope?.kind === 'product_lot'
+  const setLotOverride = (key, partNo, v) => setForm((f) => ({ ...f, [key]: { ...(f[key] || {}), [partNo]: v } }))
 
   // --- Arrange Documents ------------------------------------------------
   // Groups are derived from the live merge list + the saved arrangement, so a
@@ -1754,7 +1967,10 @@ function DraftFormModal({ pkg, profile, onClose, onSaved, onApproved }) {
   const saveDraftNow = async (silent = false) => {
     if (!silent) setSavingDraft(true)
     setError('')
-    const { error: draftError } = await updateDraftPackage(pkg.id, form)
+    // D-CERTPKG-16: on a product-lot package a quantity that equals the record's Lot
+    // Quantity is stored blank, so it keeps following the record; approval freezes it.
+    const entries = isProductLot ? productLotDraftEntries(form, ds?.autoFields?.good_qty) : form
+    const { error: draftError } = await updateDraftPackage(pkg.id, entries)
     const { error: profileError } = await persistProfile()
     // Heat numbers typed here fill material_receiving.heat_number where it is
     // still NULL. Never blocks the save — see writeBackHeatNumbers.
@@ -1769,6 +1985,11 @@ function DraftFormModal({ pkg, profile, onClose, onSaved, onApproved }) {
   }
 
   const approve = async () => {
+    // D-CERTPKG-16: what is signed is what is on screen, so a product-lot package is
+    // not approved with a quantity box blank. approveAndGenerate applies the same rule
+    // to what it freezes.
+    const quantityGap = isProductLot ? missingProductLotQuantities(form) : ''
+    if (quantityGap) { setNotice(''); setError(quantityGap); return }
     setApproving(true); setError(''); setNotice('')
     try {
       // Persist the form AND the profile before freezing. approveAndGenerate
@@ -1820,12 +2041,22 @@ function DraftFormModal({ pkg, profile, onClose, onSaved, onApproved }) {
                   <RO label="Customer" value={a.customer} />
                   <RO label="PO Number" value={a.po_number} />
                   <RO label="Part #" value={a.part_number} />
-                  <RO label="Drawing Rev" value={a.drawing_revision} />
-                  <RO label="Job #" value={a.job_number} />
-                  <RO label="Machine" value={a.machine_code} />
-                  <RO label="FLN" value={a.finishing_lot_number} />
-                  <RO label="PLN" value={a.production_lot_number} />
-                  <RO label="Good Qty" value={a.good_qty} />
+                  {isProductLot ? (
+                    <>
+                      <RO label="Product" value={a.assy_part_number} />
+                      <RO label="Sales Order" value={a.sales_order_number} />
+                      <RO label="Lot" value={a.lot_number} />
+                      <RO label="Lot Qty" value={a.good_qty} />
+                    </>
+                  ) : (
+                    <>
+                      <RO label="Job #" value={a.job_number} />
+                      <RO label="Machine" value={a.machine_code} />
+                      <RO label="FLN" value={a.finishing_lot_number} />
+                      <RO label="PLN" value={a.production_lot_number} />
+                      <RO label="Good Qty" value={a.good_qty} />
+                    </>
+                  )}
                 </div>
                 {a.components?.length > 0 && (
                   <div className="px-4 pb-4">
@@ -1835,7 +2066,7 @@ function DraftFormModal({ pkg, profile, onClose, onSaved, onApproved }) {
                         <thead><tr className="bg-gray-800/60 text-gray-400">
                           <th className="text-left px-2 py-1">Part</th>
                           <th className="text-left px-2 py-1">Final Lot</th>
-                          <th className="text-left px-2 py-1">Prod Lot</th>
+                          <th className="text-left px-2 py-1">Prod Lot(s)</th>
                           <th className="text-left px-2 py-1">Material Lot</th>
                         </tr></thead>
                         <tbody className="divide-y divide-gray-800">
@@ -1905,17 +2136,30 @@ function DraftFormModal({ pkg, profile, onClose, onSaved, onApproved }) {
                 <div className="p-4 space-y-4">
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                     <div><label className={roLabel}>Qty Shipped</label><input value={form.quantity_shipped ?? ''} onChange={(e) => setF('quantity_shipped', e.target.value)} className={input} /></div>
-                    <div><label className={roLabel}>Lot Number</label><input value={form.lot_number ?? ''} onChange={(e) => setF('lot_number', e.target.value)} className={input} /></div>
-                    <div>
-                      {/* Prefilled from work_order_assemblies.assembly_lot_number when the
-                          assembly module has stamped one for this WO; manual entry until
-                          then. No code change is needed when the module comes online — the
-                          prefill starts populating on its own. */}
-                      <label className={roLabel}>Assembly Lot Number</label>
-                      <input value={form.assembly_lot_number ?? ''} onChange={(e) => setF('assembly_lot_number', e.target.value)} className={input} />
-                    </div>
+                    {/* D-CERTPKG-19: a product lot has one lot, an assembly lot. It is entered once,
+                        as Assembly Lot Number, and prints once on the cover. Work orders keep
+                        Lot Number (the FLN) and a separate Assembly Lot Number box. */}
+                    <div><label className={roLabel}>{isProductLot ? 'Assembly Lot Number' : 'Lot Number'}</label><input value={form.lot_number ?? ''} onChange={(e) => setF('lot_number', e.target.value)} className={input} /></div>
+                    {!isProductLot && (
+                      <div>
+                        {/* Prefilled from work_order_assemblies.assembly_lot_number when the
+                            assembly module has stamped one for this WO; manual entry until
+                            then. No code change is needed when the module comes online — the
+                            prefill starts populating on its own. */}
+                        <label className={roLabel}>Assembly Lot Number</label>
+                        <input value={form.assembly_lot_number ?? ''} onChange={(e) => setF('assembly_lot_number', e.target.value)} className={input} />
+                      </div>
+                    )}
+                    {/* D-CERTPKG-18: prefilled from the part's drawing revision; prints on the cover. */}
+                    <div><label className={roLabel}>Drawing Rev</label><input value={form.drawing_revision ?? ''} onChange={(e) => setF('drawing_revision', e.target.value)} className={input} /></div>
                     <div><label className={roLabel}>Cert Package Emailed To</label><input value={form.emailed_to ?? ''} onChange={(e) => setF('emailed_to', e.target.value)} className={input} /></div>
                   </div>
+                  {isProductLot && (
+                    <p className="text-[11px] text-gray-500">
+                      Qty Shipped and the Quality Control Release Quantity follow the record's Lot Quantity until a different
+                      number is typed here. Enter or change the Lot Quantity with Edit in the record's header.
+                    </p>
+                  )}
                   <div>
                     <div className={roLabel + ' mb-1'}>Lot Assembly Test</div>
                     <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
@@ -1933,7 +2177,16 @@ function DraftFormModal({ pkg, profile, onClose, onSaved, onApproved }) {
                       <div><label className={roLabel}>Inspector</label><input value={form.qc_inspector ?? ''} onChange={(e) => setF('qc_inspector', e.target.value)} className={input} /></div>
                     </div>
                   </div>
-                  {a.components?.length > 0 && (
+                  {isProductLot && (
+                    <ProductLotComponentLots
+                      components={a.components}
+                      form={form}
+                      onChange={setLotOverride}
+                      inputClass={input}
+                      labelClass={roLabel}
+                    />
+                  )}
+                  {!isProductLot && a.components?.length > 0 && (
                     <div>
                       <div className={roLabel + ' mb-1'}>Material Lot Overrides</div>
                       <p className="text-[11px] text-gray-500 mb-2">
@@ -2103,13 +2356,13 @@ function ArrangeDocumentsSection({ groups, onMoveGroup, onMoveItem, onToggleItem
 // ---------------------------------------------------------------------------
 // Cert Packages log (below Documents)
 // ---------------------------------------------------------------------------
-function CertPackagesSection({ workOrderId, canWrite, profile, refreshKey, onEditDraft, onRegenerate }) {
+function CertPackagesSection({ scope, canWrite, profile, refreshKey, onEditDraft, onRegenerate }) {
   const [pkgs, setPkgs] = useState(null)
   const [busyId, setBusyId] = useState(null)
 
   const load = useCallback(async () => {
-    setPkgs(await listPackages(workOrderId))
-  }, [workOrderId])
+    setPkgs(await listPackages(scope))
+  }, [scope])
 
   useEffect(() => { load() }, [load, refreshKey])
 
@@ -2130,13 +2383,16 @@ function CertPackagesSection({ workOrderId, canWrite, profile, refreshKey, onEdi
   const regenerate = async (pkg) => {
     setBusyId(pkg.id)
     try {
-      const { data, error } = await createDraftPackage({
-        workOrderId: pkg.work_order_id,
-        jobId: pkg.job_id,
-        partId: pkg.part_id,
-        finishingLotNumber: pkg.finishing_lot_number,
-        formData: pkg.snapshot?.formData || pkg.form_data || {},
-      }, profile?.id)
+      const formData = pkg.snapshot?.formData || pkg.form_data || {}
+      const { data, error } = pkg.cert_product_lot_id
+        ? await regenerateProductLotPackage(pkg, formData, profile?.id)
+        : await createDraftPackage({
+          workOrderId: pkg.work_order_id,
+          jobId: pkg.job_id,
+          partId: pkg.part_id,
+          finishingLotNumber: pkg.finishing_lot_number,
+          formData,
+        }, profile?.id)
       if (error) throw error
       onRegenerate(data)
     } catch (err) {
@@ -2153,7 +2409,7 @@ function CertPackagesSection({ workOrderId, canWrite, profile, refreshKey, onEdi
       {pkgs === null ? (
         <div className="flex items-center gap-2 text-gray-500 text-sm py-4"><Loader2 size={16} className="animate-spin" /> Loading packages…</div>
       ) : pkgs.length === 0 ? (
-        <div className="text-sm text-gray-600 border border-gray-800 rounded-lg p-4">No cert packages built for this work order yet.</div>
+        <div className="text-sm text-gray-600 border border-gray-800 rounded-lg p-4">No cert packages built for this {scopeNoun(scope)} yet.</div>
       ) : (
         <div className="border border-gray-800 rounded-lg divide-y divide-gray-800 overflow-hidden">
           {pkgs.map((pkg) => {

@@ -3,7 +3,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  clearanceStatusText, clearanceTone, needsAttention, clearanceReason, canRetry, costSourceText, fmtUnitCost,
+  clearanceStatusText, clearanceTone, needsAttention, clearanceReason, canRetry, costSourceText, fmtUnitCost, costText,
   splitClearanceAdds, settingOn, clearanceEmptyText, monthDay, workOrderLine, clearanceAt,
 } from './assemblyClearanceMath.js'
 
@@ -28,7 +28,7 @@ test('attention: the view\'s needs_attention, else held / failed; the reason in 
 })
 
 test('retry is not offered for a job with more than one finishing lot, nor for a row that needs nothing', () => {
-  assert.equal(canRetry({ status: 'held', hold_code: 'no_cost' }), true)
+  assert.equal(canRetry({ status: 'held', hold_code: 'no_lot' }), true)
   assert.equal(canRetry({ status: 'failed', hold_code: null }), true)
   assert.equal(canRetry({ status: 'held', hold_code: 'multi_lot' }), false)
   assert.equal(canRetry({ status: 'queued' }), false)
@@ -42,6 +42,18 @@ test('cost and its source', () => {
   assert.equal(fmtUnitCost('0.0375'), '$0.0375')
   assert.equal(fmtUnitCost(12), '$12.00')
   assert.equal(fmtUnitCost(null), '—')
+})
+
+test('D-ASM-66: the cost-source words, and a Fishbowl average row shows its figure only once the bridge has sent it', () => {
+  assert.deepEqual(['skynet', 'fishbowl_std', 'fishbowl_avg'].map(costSourceText), ['SkyNet', 'Fishbowl std', 'Fishbowl average'])
+  assert.equal(costText({ status: 'queued', unit_cost: null, cost_source: 'fishbowl_avg' }), 'Fishbowl average')
+  assert.equal(costText({ status: 'done', unit_cost: 0.079681275, cost_source: 'fishbowl_avg' }), '$0.0797 (Fishbowl average)')
+  assert.equal(costText({ status: 'done', unit_cost: 0, cost_source: 'fishbowl_avg' }), '$0.00 (Fishbowl average)')
+  assert.equal(costText({ status: 'done', unit_cost: 1.25, cost_source: 'skynet' }), '$1.25 (SkyNet)')
+  assert.equal(costText({ status: 'queued', unit_cost: '0.0375', cost_source: 'fishbowl_std' }), '$0.0375 (Fishbowl std)')
+  assert.equal(costText({ unit_cost: 2, cost_source: null }), '$2.00')
+  assert.equal(costText({ unit_cost: null, cost_source: null }), '—')
+  assert.equal(costText(null), '—')
 })
 
 test('the list: attention rows first (newest first), then the rest by when they last moved', () => {

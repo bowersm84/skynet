@@ -12,7 +12,7 @@ import { syncProducts, syncCustomers } from './pricing.mjs'
 import { syncProductTree, syncPricingRules } from './rulesTree.mjs'
 import { MO_KINDS, runMoCommand } from './mo.mjs'
 import { WO_POST_KIND, runWoPost } from './woPost.mjs'
-import { INVENTORY_ADD_KIND, runInventoryAdd } from './inventoryAdd.mjs'
+import { INVENTORY_ADD_KIND, runInventoryAdd, COST_SOURCE_WORDS } from './inventoryAdd.mjs'
 
 // D-ASM-23 dispatch table: kind -> the Fishbowl import name(s) to post, in order (configurable because the names
 // are Fishbowl's), and the mirror to re-read after a real push. It is resolved inside the handler's try, so a kind
@@ -79,7 +79,7 @@ export function invAddGate(cfg) {
   return { write: true, why: null }
 }
 
-const addLine = (r) => `${r.part_number ?? '?'} lot ${r.lot ?? '?'} × ${r.quantity ?? '?'} at ${r.unit_cost ?? '?'} into location ${r.location_id ?? '?'} (on hand ${r.qty_before ?? '?'} → ${r.qty_after ?? '?'})${r.already ? ' · already added' : ''}`
+const addLine = (r) => `${r.part_number ?? '?'} lot ${r.lot ?? '?'} × ${r.quantity ?? '?'} at ${r.unit_cost ?? '?'}${r.cost_source ? ` (${COST_SOURCE_WORDS[r.cost_source] ?? r.cost_source})` : ''} into location ${r.location_id ?? '?'} (on hand ${r.qty_before ?? '?'} → ${r.qty_after ?? '?'})${r.already ? ' · already added' : ''}`
 
 async function runMo(fb, sky, cmd, { cfg, log, refreshMo, removeMo, refreshTags, refreshPartTags, fishbowlVersion }) {
   const isPost = cmd.kind === WO_POST_KIND

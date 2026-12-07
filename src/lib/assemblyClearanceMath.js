@@ -21,12 +21,24 @@ export function clearanceReason(row) {
 // Retry is offered unless the server would refuse it outright (a job carrying more than one finishing lot).
 export const canRetry = (row) => needsAttention(row) && row?.hold_code !== 'multi_lot'
 
-export const COST_SOURCE_WORDS = { skynet: 'SkyNet', fishbowl_std: 'Fishbowl std' }
+// S17 D3a2 (D-ASM-66): the cost order is SkyNet's parts.unit_cost, else Fishbowl's standard cost, else the part's
+// Fishbowl average, which the bridge reads at the add. A fishbowl_avg row has no figure until the bridge has sent it.
+export const COST_SOURCE_WORDS = { skynet: 'SkyNet', fishbowl_std: 'Fishbowl std', fishbowl_avg: 'Fishbowl average' }
 export const costSourceText = (source) => (source ? COST_SOURCE_WORDS[source] ?? source : null)
 
+const hasCost = (v) => v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v))
+
 export function fmtUnitCost(v) {
-  if (v === null || v === undefined || v === '' || !Number.isFinite(Number(v))) return '—'
+  if (!hasCost(v)) return '—'
   return `$${Number(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 4 })}`
+}
+
+// The cost on a row: "$1.25 (SkyNet)"; a queued fishbowl_avg row, before the bridge has read the average, the source
+// alone ("Fishbowl average"); "—" with neither.
+export function costText(row) {
+  const source = costSourceText(row?.cost_source)
+  if (!hasCost(row?.unit_cost)) return source || '—'
+  return source ? `${fmtUnitCost(row.unit_cost)} (${source})` : fmtUnitCost(row.unit_cost)
 }
 
 // When the row last moved (for the recent list's order and its time stamp).

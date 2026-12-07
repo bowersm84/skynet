@@ -2,10 +2,16 @@
 //
 // One command, kind inventory_add, queued by SkyNet when Roger clears a machined lot (migration
 // 2026-12-07_S17_D3a_machined_orders.sql, _fb_clearance_try_queue): at his finishing-batch approval, or for an outsourced
-// job when the last outside step is back. The lot is the finishing lot (FLN), the quantity his good count, the unit cost
-// SkyNet's (parts.unit_cost) or Fishbowl's standard cost, the location Receiving. Payload:
+// job when the last outside step is back. The lot is the finishing lot (FLN), the quantity his good count, the location
+// Receiving. Payload:
 //   { add_id, source, job_number, wo_number, part_number, lot, quantity, unit_cost, cost_source, location_id, note,
 //     min_version, attempt, write_part_prefix }
+//
+// The cost (D-ASM-66, amending D-ASM-65; a machined lot is never held for cost): SkyNet's parts.unit_cost when above
+// zero (cost_source skynet), else Fishbowl's standard cost when above zero (fishbowl_std) — both arrive as unit_cost;
+// else unit_cost is null and cost_source fishbowl_avg, and the bridge reads the part's average cost in Fishbowl
+// (partcost.avgCost) before the write and sends it, or "0" when Fishbowl has none — the same as a hand add today, which
+// leaves the part's average where it was. The result carries the cost sent and its source on every path.
 //
 // It sends one call, with the body probes 1 and 2 proved on Fishbowl 26.11 (D-ASM-59 route B, D-ASM-60 T2;
 // Docs/probes/2026-11-24_*):
@@ -28,6 +34,9 @@ import { versionAtLeast } from './fbVersion.mjs'
 export const INVENTORY_ADD_KIND = 'inventory_add'
 export const NOTE_MAX = 100 // inventorylog.info is varchar(100) on 26.11
 export const LOT_MAX = 256  // trackingtext.info and trackinginfo.info are varchar(256) on 26.11
+export const COST_SCALE = 9 // partcost.avgCost, costlayer costs and inventorylog.cost are decimal(28,9) on 26.11
+export const COST_SOURCE_WORDS = { skynet: 'SkyNet', fishbowl_std: 'Fishbowl std', fishbowl_avg: 'Fishbowl average' }
+export const AVG_SOURCE = 'fishbowl_avg'
 const UOM_EACH = 1          // the only unit the probes added in
 const LOT_TRACKING = 1      // part tracking id 1 = Lot Number
 const INVENTORY_PART = 10   // part.typeId of an inventory part
@@ -52,6 +61,16 @@ const positive = (v) => {
 const nonEmpty = (v) => typeof v === 'string' && v.trim() !== ''
 const fmt = (n) => (Number.isInteger(n) ? String(n) : String(Number(n.toFixed(6))))
 
+// A unit cost as sent: at most COST_SCALE places (what Fishbowl keeps), no trailing zeros; "0" for nothing above zero.
+export function costString(n) {
+  const v = Number(n)
+  if (!Number.isFinite(v) || v <= 0) return '0'
+  const s = v.toFixed(COST_SCALE).replace(/0+$/, '').replace(/\.$/, '')
+  return s === '' ? '0' : s
+}
+// A cost read from Fishbowl (a decimal 28,9) as a number at that scale.
+const atScale = (n) => Number(Number(n).toFixed(COST_SCALE))
+
 // The tag the bridge writes into the note, and finds again.
 export const addTag = (addId) => `[SkyNet add ${addId}]`
 
@@ -72,14 +91,22 @@ export function checkAddPayload(payload) {
   if (p.lot.length > LOT_MAX) throw refuse(`lot ${JSON.stringify(p.lot.slice(0, 40))}… is longer than ${LOT_MAX} characters (Fishbowl's lot field)`)
   const quantity = whole(p.quantity)
   if (quantity === null || quantity < 1) throw refuse(`quantity ${JSON.stringify(p.quantity ?? null)} is not a whole number above 0`)
-  const unitCost = positive(p.unit_cost)
-  if (unitCost === null) throw refuse(`unit_cost ${JSON.stringify(p.unit_cost ?? null)} is not a number above 0`)
+  // D-ASM-66: a cost above zero (SkyNet's or Fishbowl's standard cost), or none with cost_source fishbowl_avg — then the
+  // bridge reads the part's Fishbowl average before the write.
+  const costSource = typeof p.cost_source === 'string' && p.cost_source.trim() ? p.cost_source.trim() : null
+  let unitCost = null
+  if (p.unit_cost === null || p.unit_cost === undefined) {
+    if (costSource !== AVG_SOURCE) throw refuse(`unit_cost ${JSON.stringify(p.unit_cost ?? null)} is not a number above 0 (it may be left out only when cost_source is ${AVG_SOURCE})`)
+  } else {
+    unitCost = positive(p.unit_cost)
+    if (unitCost === null) throw refuse(`unit_cost ${JSON.stringify(p.unit_cost)} is not a number above 0`)
+  }
   const locationId = whole(p.location_id)
   if (locationId === null || locationId < 1) throw refuse(`location_id ${JSON.stringify(p.location_id ?? null)} is not a whole number above 0`)
   const attempt = whole(p.attempt)
   if (attempt === null || attempt < 1) throw refuse(`attempt ${JSON.stringify(p.attempt ?? null)} is not a whole number of 1 or more`)
   return {
-    raw: p, addId: p.add_id.toLowerCase(), partNumber: p.part_number, lot: p.lot, quantity, unitCost, locationId, attempt,
+    raw: p, addId: p.add_id.toLowerCase(), partNumber: p.part_number, lot: p.lot, quantity, unitCost, costSource, locationId, attempt,
     minVersion: p.min_version ?? null, note: noteFor(p.note, p.add_id.toLowerCase()),
   }
 }
@@ -127,24 +154,46 @@ export async function planAdd(fb, p) {
   const logged = await fb.query(q.invAddLogged(partId, addTag(p.addId)))
   if (logged.length) return { already: true, partId, location, logged: logged[0] }
 
-  // 7. The lot's on-hand before.
-  return { already: false, partId, location, before: await onHand(fb, partId, p) }
+  // 7. The cost (D-ASM-66): the payload's, else the part's Fishbowl average now, else 0.
+  const cost = p.unitCost !== null ? { sent: costString(p.unitCost), average: null } : await averageCost(fb, partId)
+
+  // 8. The lot's on-hand before.
+  return { already: false, partId, location, cost, before: await onHand(fb, partId, p) }
 }
 
-export function addBody(p) {
+// The part's average cost in Fishbowl (partcost.avgCost): { sent, average } — sent "0" when there is none above zero.
+async function averageCost(fb, partId) {
+  const row = (await fb.query(q.invAddAvgCost(partId)))[0]
+  const avg = row && row.avgCost !== null && row.avgCost !== undefined && Number.isFinite(Number(row.avgCost)) ? atScale(row.avgCost) : null
+  return { sent: costString(avg), average: avg }
+}
+
+// The unit cost an earlier add was sent at: its cost layer's orgTotalCost / orgQty; null when the layer is not found.
+function loggedCost(logged) {
+  const qty = Number(logged?.layerQty)
+  const total = Number(logged?.layerTotalCost)
+  if (logged?.layerQty === null || logged?.layerQty === undefined || !Number.isFinite(qty) || qty <= 0 || !Number.isFinite(total)) return null
+  return atScale(total / qty)
+}
+
+export function addBody(p, cost) {
   return {
     location: { id: p.locationId },
     quantity: String(p.quantity),
     uom: { id: UOM_EACH },
-    unitCost: String(p.unitCost),
+    unitCost: cost,
     note: p.note,
     trackingItems: [{ partTracking: { id: LOT_TRACKING }, value: p.lot }],
   }
 }
 
+// unit_cost is the cost sent (D-ASM-66: SkyNet keeps it on the row); on an add already done, the cost that add was sent at
+// when its cost layer is found, else null. fishbowl_avg_cost is the average read for a fishbowl_avg add (null otherwise).
 function resultOf(p, plan, extra) {
+  const unitCost = plan.already ? loggedCost(plan.logged) : Number(plan.cost.sent)
   return {
-    add_id: p.addId, fb_part_id: plan.partId, part_number: p.partNumber, lot: p.lot, quantity: p.quantity, unit_cost: p.unitCost,
+    add_id: p.addId, fb_part_id: plan.partId, part_number: p.partNumber, lot: p.lot, quantity: p.quantity,
+    unit_cost: unitCost, cost_source: p.costSource, fishbowl_avg_cost: plan.already ? null : plan.cost.average,
     location_id: p.locationId, location: plan.location?.name ?? null, ...extra,
   }
 }
@@ -154,7 +203,7 @@ const msgOf = (body) => (body && typeof body === 'object' ? body.message || JSON
 // ── The write and what Fishbowl shows afterwards ────────────────────────────────────────────────────────────
 async function addAndCheck(fb, cmd, p, plan, { cfg, log }) {
   const path = `/api/parts/${plan.partId}/inventory/add`
-  const body = addBody(p)
+  const body = addBody(p, plan.cost.sent)
   const writes = []
   let answer = null
   const describe = (r) => {
@@ -212,8 +261,9 @@ export async function runInventoryAdd(fb, cmd, { cfg, log, dryRun, fishbowlVersi
     })
   }
   if (dryRun) {
-    const would = [{ call: `POST /api/parts/${plan.partId}/inventory/add`, body: addBody(p) }]
-    log.info(`push #${cmd.id} inventory_add: DRY RUN — would POST /api/parts/${plan.partId}/inventory/add ${JSON.stringify(would[0].body)}`)
+    const would = [{ call: `POST /api/parts/${plan.partId}/inventory/add`, body: addBody(p, plan.cost.sent) }]
+    const avg = p.unitCost === null ? ` (cost: Fishbowl average ${plan.cost.average === null ? 'none' : plan.cost.average} → sends ${plan.cost.sent})` : ''
+    log.info(`push #${cmd.id} inventory_add: DRY RUN — would POST /api/parts/${plan.partId}/inventory/add ${JSON.stringify(would[0].body)}${avg}`)
     return resultOf(p, plan, { tag_id: null, qty_before: plan.before.qty, qty_after: null, already: false, writes: [], would })
   }
   return addAndCheck(fb, cmd, p, plan, { cfg, log })

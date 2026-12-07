@@ -1,10 +1,15 @@
 // try-inventory-add.mjs — S17 D3a (D-ASM-65): drive the bridge's own inventory_add handler against the Fishbowl 26.11
 // sandbox, with no SkyNet involved (D3a VERIFY 4). It builds the command SkyNet would queue and calls inventoryAdd.mjs.
 //
-//   FB_SANDBOX_URL=http://<sandbox>:2456 node scripts/try-inventory-add.mjs <part> <lot> <qty> <unit cost> [location] [--write] [--add-id=<uuid>]
+//   FB_SANDBOX_URL=http://<sandbox>:2456 node scripts/try-inventory-add.mjs <part> <lot> <qty> <unit cost|avg|0> [location] [--write] [--add-id=<uuid>]
 //
 // DRY RUN unless --write is passed: every check runs and the body is logged, nothing is sent. --add-id reuses an earlier
 // add's id (its already-done check); without it a new id is made. The location defaults to 3 (Receiving).
+//
+// The cost (D-ASM-66): a number above 0 is sent as SkyNet's cost (cost_source skynet). `avg` sends what SkyNet queues when
+// it has no cost (unit_cost null, cost_source fishbowl_avg): the handler reads the part's Fishbowl average and sends it.
+// `0` is the same payload, but this script answers the handler's average read with no row, so it takes the "Fishbowl has
+// no average" path and sends 0 — the way to prove a $0 add on a part that does have an average.
 //
 // Fences (the probe's, D-ASM-59; sandboxGuard.mjs): the target is FB_SANDBOX_URL only and never the live server; after
 // login the server must be 26.x and the company SANDBOX before anything else; only SKYTEST- parts and only lots starting
@@ -43,10 +48,16 @@ function guardCall(method, path, body, part, lot) {
   if (lots.length !== 1 || lots[0] !== lot || !lot.startsWith(LOT_PREFIX)) throw new Error(`lot fence: the add names ${JSON.stringify(lots)}, not ${lot} — refused`)
 }
 
-// The handler sees this instead of the client: every query and call is fenced and written to the run log.
-function fenced(fb, part, lot) {
+// The handler sees this instead of the client: every query and call is fenced and written to the run log. With
+// noAverage the part's average read (queries.invAddAvgCost) is answered with no row and never reaches Fishbowl.
+const AVG_READ = /FROM partcost pc WHERE pc\.partId = \d+$/
+function fenced(fb, part, lot, { noAverage = false } = {}) {
   return {
     async query(sql) {
+      if (noAverage && AVG_READ.test(sql)) {
+        record({ kind: 'query', sql, rows: 0, answered: 'no average (cost argument 0)' })
+        return []
+      }
       const rows = await fb.query(sql)
       record({ kind: 'query', sql, rows: rows.length })
       return rows
@@ -72,7 +83,16 @@ async function openSandbox() {
   return { fb, sandbox, target, close: () => fb.logout() }
 }
 
-const USAGE = 'usage: FB_SANDBOX_URL=http://host:2456 node scripts/try-inventory-add.mjs <part> <lot> <qty> <unit cost> [location] [--write] [--add-id=<uuid>]'
+const USAGE = 'usage: FB_SANDBOX_URL=http://host:2456 node scripts/try-inventory-add.mjs <part> <lot> <qty> <unit cost|avg|0> [location] [--write] [--add-id=<uuid>]'
+
+// The cost argument → what goes in the payload (D-ASM-66).
+function costArg(cost) {
+  if (cost === 'avg') return { unitCost: null, costSource: 'fishbowl_avg', noAverage: false, words: 'Fishbowl average' }
+  if (cost === '0') return { unitCost: null, costSource: 'fishbowl_avg', noAverage: true, words: 'Fishbowl average, answered as none, so 0' }
+  const n = Number(cost)
+  if (!Number.isFinite(n) || n <= 0) throw new Error(`unit cost ${cost}: a number above 0, avg or 0\n${USAGE}`)
+  return { unitCost: n, costSource: 'skynet', noAverage: false, words: String(n) }
+}
 
 function args(argv) {
   const flags = argv.filter((a) => a.startsWith('--'))
@@ -84,20 +104,20 @@ function args(argv) {
   if (!part.startsWith(PART_PREFIX)) throw new Error(`parts fence: ${part} — only ${PART_PREFIX} parts`)
   if (!lot.startsWith(LOT_PREFIX)) throw new Error(`lot fence: ${lot} — only lots starting ${LOT_PREFIX}`)
   const addId = (flags.find((f) => f.startsWith('--add-id=')) || '').slice('--add-id='.length) || randomUUID()
-  return { part, lot, quantity: Number(qty), unitCost: Number(cost), locationId: loc === undefined ? RECEIVING : Number(loc), addId, write: flags.includes('--write') }
+  return { part, lot, quantity: Number(qty), ...costArg(cost), locationId: loc === undefined ? RECEIVING : Number(loc), addId, write: flags.includes('--write') }
 }
 
 try {
   sandboxTarget() // fences 1 and 2, before anything touches the network
   const a = args(process.argv.slice(2))
   const payload = { add_id: a.addId, source: 'job', job_number: 'SBX-D3A-TRY', wo_number: null, part_number: a.part, lot: a.lot,
-    quantity: a.quantity, unit_cost: a.unitCost, cost_source: 'skynet', location_id: a.locationId,
+    quantity: a.quantity, unit_cost: a.unitCost, cost_source: a.costSource, location_id: a.locationId,
     note: 'SBX D3a try (S17) - sandbox only', min_version: '26.11', attempt: 1, write_part_prefix: PART_PREFIX }
   const cmd = { id: `try-${a.addId.slice(0, 8)}`, kind: INVENTORY_ADD_KIND, dry_run: !a.write, payload }
-  console.error(`try-inventory-add: ${a.write ? 'WRITE' : 'DRY RUN (pass --write to add)'} — ${a.part} lot ${a.lot} × ${a.quantity} at ${a.unitCost} into location ${a.locationId}, add ${a.addId}`)
+  console.error(`try-inventory-add: ${a.write ? 'WRITE' : 'DRY RUN (pass --write to add)'} — ${a.part} lot ${a.lot} × ${a.quantity} at ${a.words} into location ${a.locationId}, add ${a.addId}`)
   const s = await openSandbox()
   try {
-    const r = await runInventoryAdd(fenced(s.fb, a.part, a.lot), cmd, { cfg, log, dryRun: !a.write, fishbowlVersion: s.sandbox.version })
+    const r = await runInventoryAdd(fenced(s.fb, a.part, a.lot, { noAverage: a.noAverage }), cmd, { cfg, log, dryRun: !a.write, fishbowlVersion: s.sandbox.version })
     record({ kind: 'result', step: a.write ? 'add' : 'add --dry-run', add_id: a.addId, result: r })
     show({ dry_run: !a.write, ...r })
   } catch (e) {

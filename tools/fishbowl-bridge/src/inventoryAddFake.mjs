@@ -1,7 +1,9 @@
 // inventoryAddFake.mjs — test support for inventoryAdd.test.mjs and push.test.mjs (D-ASM-65): a fake Fishbowl that
 // answers the inventory add's own SQL (queries.mjs) and the one REST call probes 1 and 2 proved, and applies it the way
 // the sandbox did: the lot's tag in the location grows by the quantity (a new tag when there is none) and the note lands
-// in inventorylog.info (typeId 64). Not a test file itself; no I/O.
+// in inventorylog.info (typeId 64). D3a2 (D-ASM-66): the add also makes a cost layer (costlayer.recordId = the log row,
+// orgTotalCost / orgQty = the cost sent) and moves the part's average (partcost) the way Fishbowl does. Not a test file
+// itself; no I/O.
 import { INVENTORY_ADD_KIND } from './inventoryAdd.mjs'
 
 export const quiet = { info: () => {}, warn: () => {}, error: () => {} }
@@ -25,6 +27,9 @@ export function world(mut = () => {}) {
     locations: { 3: { id: 3, name: 'Receiving', activeFlag: true, locationGroupId: 1 } },
     tags: [], // { tagId, tagNum, partId, lot, locationId, qty }
     log: [],  // inventorylog: { id, partId, typeId, info, changeQty, endLocationId, recordId, dateCreated }
+    layers: [], // costlayer: { recordId, partId, tableId, orgQty, orgTotalCost }
+    // partcost by part id: the sandbox's SKYTEST-STUD figures (2026-12-07). Delete the row for "Fishbowl has no average".
+    partcost: { [PART_ID]: { avgCost: 0.079681275, qty: 971, totalCost: 77.370518025 } },
     nextTag: 107000,
     nextLog: 880000,
     answer: null, // (body, w) => { status, body } | throws — replaces the sandbox's behaviour of the add
@@ -40,7 +45,15 @@ export function applyAdd(w, partId, body) {
   let t = w.tags.find((x) => x.partId === partId && x.lot === lot && x.locationId === body.location.id)
   if (!t) { t = { tagId: w.nextTag++, tagNum: String(150000 + w.tags.length), partId, lot, locationId: body.location.id, qty: 0 }; w.tags.push(t) }
   t.qty += qty
-  w.log.push({ id: w.nextLog++, partId, typeId: 64, info: body.note, changeQty: qty, endLocationId: body.location.id, recordId: t.tagId, dateCreated: '2026-12-07 10:00:00' })
+  const logId = w.nextLog++
+  w.log.push({ id: logId, partId, typeId: 64, info: body.note, changeQty: qty, endLocationId: body.location.id, recordId: t.tagId, dateCreated: '2026-12-07 10:00:00' })
+  if (body.unitCost === undefined) return // a test's hand-made add with no cost: no layer, as if none were found
+  const total = qty * Number(body.unitCost)
+  w.layers.push({ recordId: logId, partId, tableId: -1081854656, orgQty: qty, orgTotalCost: total })
+  const pc = w.partcost[partId] || (w.partcost[partId] = { avgCost: 0, qty: 0, totalCost: 0 })
+  pc.qty += qty
+  pc.totalCost += total
+  pc.avgCost = pc.qty > 0 ? Number((pc.totalCost / pc.qty).toFixed(9)) : 0
 }
 
 export function fakeFishbowl(w = world()) {
@@ -61,8 +74,15 @@ export function fakeFishbowl(w = world()) {
         return nums.flatMap((n) => (w.tracking[n] || []).map((id) => ({ partNum: n, partTrackingId: id })))
       }
       if ((m = sql.match(/^SELECT id, name, activeFlag, locationGroupId FROM location WHERE id = (\d+)$/))) return w.locations[m[1]] ? [{ ...w.locations[m[1]] }] : []
-      if ((m = sql.match(/FROM inventorylog il WHERE il\.partId = (\d+) AND il\.typeId = 64 AND il\.info LIKE '%(.*)%' ORDER BY il\.id$/s))) {
-        return w.log.filter((l) => l.partId === Number(m[1]) && l.typeId === 64 && String(l.info).includes(m[2])).map((l) => ({ ...l }))
+      if ((m = sql.match(/FROM inventorylog il\s+LEFT JOIN costlayer cl ON cl\.recordId = il\.id AND cl\.partId = il\.partId AND cl\.tableId = -1081854656\s+WHERE il\.partId = (\d+) AND il\.typeId = 64 AND il\.info LIKE '%(.*)%' ORDER BY il\.id$/s))) {
+        return w.log.filter((l) => l.partId === Number(m[1]) && l.typeId === 64 && String(l.info).includes(m[2])).map((l) => {
+          const cl = w.layers.find((x) => x.recordId === l.id && x.partId === l.partId && x.tableId === -1081854656)
+          return { ...l, layerQty: cl ? cl.orgQty : null, layerTotalCost: cl ? cl.orgTotalCost : null }
+        })
+      }
+      if ((m = sql.match(/^SELECT pc\.avgCost, pc\.qty, pc\.totalCost FROM partcost pc WHERE pc\.partId = (\d+)$/))) {
+        const pc = w.partcost[m[1]]
+        return pc ? [{ ...pc }] : []
       }
       if ((m = sql.match(/WHERE tag\.partId = (\d+) AND tag\.locationId = (\d+) AND tt\.info = '(.*)' AND tag\.qty > 0 ORDER BY tag\.id$/s))) {
         return w.tags.filter((t) => t.partId === Number(m[1]) && t.locationId === Number(m[2]) && t.lot === m[3] && t.qty > 0)

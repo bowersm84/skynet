@@ -292,11 +292,23 @@ two servers number their records apart from 2026-11-24 on, and mixing them would
 **What is added, and when.** When Roger clears a machined lot (his finishing-batch approval, or for an outsourced job
 the last outside step back), SkyNet writes a row in `fb_clearance_adds` and queues an `inventory_add` command
 (migration `2026-12-07_S17_D3a_machined_orders.sql`, `_fb_clearance_try_queue`): the part, its finishing lot (FLN), his
-good count, Receiving (location 3), at `parts.unit_cost` when above zero, else Fishbowl's standard cost. Nothing waits
-for TCO. A row SkyNet cannot send (no lot, more than one lot, no cost, Fishbowl too old, switch off) is **held** with
-its reason; the Assembly Board's "Machined lots to Fishbowl" list shows it. Only parts inside the write fence are
-queued. Payload:
+good count, Receiving (location 3), at the cost below. Nothing waits for TCO, and nothing waits for a cost. A row
+SkyNet cannot send (no lot, more than one lot, Fishbowl too old, switch off) is **held** with its reason; the Assembly
+Board's "Machined lots to Fishbowl" list shows it. Only parts inside the write fence are queued. Payload:
 `{ add_id, source, job_number, wo_number, part_number, lot, quantity, unit_cost, cost_source, location_id, note, min_version, attempt, write_part_prefix }`.
+
+**The cost (S17 D3a2, D-ASM-66: a machined lot is never held for cost).** In this order:
+
+1. `parts.unit_cost` above zero: sent as it is, `cost_source` `skynet`.
+2. Else Fishbowl's standard cost above zero: `fishbowl_std`.
+3. Else `unit_cost` null and `cost_source` `fishbowl_avg`: just before the write the bridge reads the part's average
+   cost in Fishbowl (`partcost.avgCost`, decimal 28,9) and sends it at that scale, or `"0"` when Fishbowl has none, the
+   same as a hand add, which leaves the average where it was.
+
+The result carries `unit_cost` (the cost sent; for an add already done, the cost that add was sent at, from its cost
+layer, else null) and `cost_source`, and SkyNet keeps both on the row. The costing model will fill `parts.unit_cost`
+later; when it does, step 1 takes over with no change here. Proved on the 26.11 sandbox 2026-12-07: an add at the
+average left SKYTEST-STUD's average at 0.079681275; Fishbowl accepted `"unitCost": "0"` (200) and made a $0 cost layer.
 
 **The call.** `src/inventoryAdd.mjs` sends one call, with the body probes 1 and 2 proved on the 26.11 sandbox
 (`Docs/probes/2026-11-24_sandbox_fulfill_probe_results.md` route B, `..._cost_control_probe_results.md` T2):
@@ -310,13 +322,14 @@ Quantity and cost go as strings. The note is cut to `inventorylog.info`'s 100 ch
 `[SkyNet add <add_id>]` tag whole. Never `rawGoods`, never `GET /api/picks/:id`.
 
 **Order of work.** Every check that can refuse runs before the write: the payload (add_id a uuid, part and lot set,
-lot within 256 characters, whole quantity above 0, cost above 0, whole location id, attempt ≥ 1); the fence (as for
+lot within 256 characters, whole quantity above 0, cost above 0 or left out with `fishbowl_avg`, whole location id, attempt ≥ 1); the fence (as for
 the MO commands; the part number must start with the prefix); the version (known, ≥ `FB_INV_ADD_MIN_VERSION` and ≥ the
 payload's `min_version`); the part by SQL (there, active, an inventory part, tracked by lot number only, UOM id 1); the
 location (there, active). Then the **already-done check**: Fishbowl keeps the add's note in `inventorylog.info`
 (typeId 64, read on the sandbox 2026-12-07), so an `inventorylog` row for the part carrying this add's tag means an
-earlier attempt went through — the command finishes done with `already: true` and nothing is sent. Then the lot's
-on-hand in the location (sum of its tags) is read, the add is sent, and the on-hand is read again.
+earlier attempt went through — the command finishes done with `already: true` and nothing is sent. Then the cost (the
+average, for `fishbowl_avg`) and the lot's on-hand in the location (sum of its tags) are read, the add is sent, and the
+on-hand is read again.
 
 **Outcomes.** 2xx and on hand = before + quantity: done, with `qty_before`, `qty_after`, `tag_id`,
 `inventory_log_id`; the part joins the tags scope and the tags poll runs once, so SkyNet sees the lot in the same
@@ -344,7 +357,8 @@ stock to since it started — a machined part used on no BOM still mirrors.
 SkyNet, **dry run unless `--write`**:
 `FB_SANDBOX_URL=http://<sandbox>:2456 node scripts/try-inventory-add.mjs SKYTEST-STUD SBX-D3-0001 1 1.25 3`
 (`SKYTEST-` parts and `SBX-` lots only; `--add-id=<uuid>` reruns an earlier add to see its already-done check; run log
-`logs/try-inventory-add.jsonl`, redacted).
+`logs/try-inventory-add.jsonl`, redacted). The cost argument may be `avg` (the payload SkyNet queues with no cost: the
+handler reads the Fishbowl average) or `0` (the same payload, with the average read answered as none, so `"0"` is sent).
 
 ## Setup (dev PC against TEST, or the Fishbowl server against PROD)
 1. `cd tools/fishbowl-bridge && npm install`

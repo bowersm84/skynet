@@ -534,6 +534,14 @@ export const q = {
     FROM tag JOIN trackingtext tt ON tt.tagId = tag.id AND tt.partTrackingId = 1
     WHERE tag.partId = ${Number(partId)} AND tag.locationId = ${Number(locationId)} AND tt.info = ${strLit(lot)} AND tag.qty > 0 ORDER BY tag.id`,
   // The already-done check: an add of this part whose note carries the add's tag ([SkyNet add <add_id>]).
-  invAddLogged: (partId, tagText) => `SELECT il.id, il.changeQty, il.endLocationId, il.recordId, il.dateCreated
-    FROM inventorylog il WHERE il.partId = ${Number(partId)} AND il.typeId = 64 AND il.info LIKE ${strLit(`%${tagText}%`)} ORDER BY il.id`,
+  // S17 D3a2 (D-ASM-66): with the cost layer the add made — costlayer.recordId = inventorylog.id, tableId -1081854656
+  // (inventorylog), orgTotalCost / orgQty = the unit cost the add was sent at. inventorylog.cost is NOT that cost: it is
+  // the part's average just before the add (sandbox, 2026-12-07; D-ASM-60).
+  invAddLogged: (partId, tagText) => `SELECT il.id, il.changeQty, il.endLocationId, il.recordId, il.dateCreated,
+      cl.orgQty AS layerQty, cl.orgTotalCost AS layerTotalCost
+    FROM inventorylog il
+    LEFT JOIN costlayer cl ON cl.recordId = il.id AND cl.partId = il.partId AND cl.tableId = -1081854656
+    WHERE il.partId = ${Number(partId)} AND il.typeId = 64 AND il.info LIKE ${strLit(`%${tagText}%`)} ORDER BY il.id`,
+  // S17 D3a2 (D-ASM-66): the part's average cost, as the valuation mirror reads it (partcost.avgCost, decimal 28,9).
+  invAddAvgCost: (partId) => `SELECT pc.avgCost, pc.qty, pc.totalCost FROM partcost pc WHERE pc.partId = ${Number(partId)}`,
 }

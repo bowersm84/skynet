@@ -237,11 +237,22 @@ test('a real add finishes done with the result and re-reads that part\'s tags on
     refreshTags: async () => { throw new Error('the add re-reads its own part, not the whole scope') }, refreshPartTags: async (ids) => { parts.push(...ids) } })
   assert.deepEqual([finished[0].ok, finished[0].result.dry_run, finished[0].result.qty_before, finished[0].result.qty_after, finished[0].result.already], [true, false, 0, 49, false])
   assert.deepEqual(parts, [PART_ID])
-  assert.ok(lines.includes('push #71 inventory_add: done — SKYTEST-STUD lot FLN-100267 × 49 at 1.25 into location 3 (on hand 0 → 49)'), lines.join('\n'))
+  assert.ok(lines.includes('push #71 inventory_add: done — SKYTEST-STUD lot FLN-100267 × 49 at 1.25 (SkyNet) into location 3 (on hand 0 → 49)'), lines.join('\n'))
   finished.length = 0
   await runPushCommands(addFishbowl(), queueOf([addCmd()], finished), { cfg: addCfg(), log: quiet, max: 3, fishbowlVersion: '25.9' })
   assert.deepEqual([finished[0].ok, /Fishbowl is version 25\.9/.test(finished[0].error), finished[0].result.halted], [false, true, false])
   assert.equal(moHaltState(), null)
+})
+
+test('D-ASM-66: an add SkyNet queued without a cost logs the Fishbowl average it sent and the source in words', async () => {
+  resetMoHalt()
+  const finished = []
+  const lines = []
+  const fb = addFishbowl()
+  await runPushCommands(fb, queueOf([addCmd({ unit_cost: null, cost_source: 'fishbowl_avg' })], finished), { cfg: addCfg(), log: { ...quiet, info: (m) => lines.push(m) }, max: 3,
+    fishbowlVersion: '26.11', refreshPartTags: async () => {} })
+  assert.deepEqual([finished[0].ok, finished[0].result.unit_cost, finished[0].result.cost_source, fb.calls[0].body.unitCost], [true, 0.079681275, 'fishbowl_avg', '0.079681275'])
+  assert.ok(lines.includes('push #71 inventory_add: done — SKYTEST-STUD lot FLN-100267 × 49 at 0.079681275 (Fishbowl average) into location 3 (on hand 0 → 49)'), lines.join('\n'))
 })
 
 test('an add already in Fishbowl finishes done with already, sends nothing and re-reads nothing', async () => {

@@ -6,7 +6,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { MoRefusal, MoUnexpected } from './mo.mjs'
-import { runInventoryAdd, checkAddPayload, noteFor, addTag, NOTE_MAX, LOT_MAX } from './inventoryAdd.mjs'
+import { runInventoryAdd, checkAddPayload, noteFor, addTag, costString, NOTE_MAX, LOT_MAX } from './inventoryAdd.mjs'
 import { PART, PART_ID, ADD_ID, cfg, cmd, ctx, world, fakeFishbowl, applyAdd } from './inventoryAddFake.mjs'
 
 const writesOf = (fb) => fb.calls.filter((c) => c.method !== 'GET')
@@ -222,4 +222,87 @@ test('9. a long note is cut to the field, the add tag kept whole; no note → th
   const fb = fakeFishbowl()
   await runInventoryAdd(fb, cmd({ note: 'x'.repeat(300) }), ctx())
   assert.equal(fb.calls[0].body.note.length, NOTE_MAX)
+})
+
+// ── 10. The cost (S17 D3a2, D-ASM-66: a machined lot is never held for cost) ──────────────────────────────────
+const AVG = { unit_cost: null, cost_source: 'fishbowl_avg' }
+const avgReads = (fb) => fb.queries.filter((s) => /FROM partcost pc/.test(s)).length
+
+test('10. a null cost without cost_source fishbowl_avg is refused; fishbowl_avg with a cost of 0 too — nothing read or sent', async () => {
+  const cases = [
+    [{ unit_cost: null }, /unit_cost null is not a number above 0 \(it may be left out only when cost_source is fishbowl_avg\)/],
+    [{ unit_cost: undefined }, /unit_cost null is not a number above 0 \(it may be left out only/],
+    [{ unit_cost: null, cost_source: 'fishbowl_std' }, /left out only when cost_source is fishbowl_avg/],
+    [{ unit_cost: null, cost_source: null }, /left out only when cost_source is fishbowl_avg/],
+    [{ unit_cost: 0, cost_source: 'fishbowl_avg' }, /unit_cost 0 is not a number above 0$/],
+  ]
+  for (const [over, re] of cases) {
+    const fb = fakeFishbowl()
+    await assert.rejects(runInventoryAdd(fb, cmd(over), ctx()), refused(re), JSON.stringify(over))
+    assert.equal(fb.calls.length + fb.queries.length, 0)
+  }
+})
+
+test('10b. fishbowl_avg with an average above 0: the average is read before the write and sent at Fishbowl\'s scale', async () => {
+  const fb = fakeFishbowl()
+  const r = await runInventoryAdd(fb, cmd(AVG), ctx())
+  assert.equal(fb.calls.length, 1)
+  assert.equal(fb.calls[0].body.unitCost, '0.079681275')
+  assert.ok(fb.queries.findIndex((s) => /FROM partcost pc/.test(s)) >= 0)
+  assert.deepEqual([r.unit_cost, r.cost_source, r.fishbowl_avg_cost, r.qty_after], [0.079681275, 'fishbowl_avg', 0.079681275, 49])
+  assert.equal(fb.w.partcost[PART_ID].avgCost, 0.079681275) // added at the average, the average stays where it was
+  const long = fakeFishbowl(world((w) => { w.partcost[PART_ID].avgCost = 0.12345678912345 }))
+  await runInventoryAdd(long, cmd(AVG), ctx())
+  assert.equal(long.calls[0].body.unitCost, '0.123456789') // never more places than Fishbowl keeps
+})
+
+test('10c. fishbowl_avg with an average of 0, none or no partcost row: "0" is sent', async () => {
+  const cases = [
+    [(w) => { w.partcost[PART_ID].avgCost = 0 }, 0],
+    [(w) => { w.partcost[PART_ID].avgCost = null }, null],
+    [(w) => { delete w.partcost[PART_ID] }, null],
+  ]
+  for (const [mut, avg] of cases) {
+    const fb = fakeFishbowl(world(mut))
+    const r = await runInventoryAdd(fb, cmd(AVG), ctx())
+    assert.equal(fb.calls[0].body.unitCost, '0')
+    assert.deepEqual([r.unit_cost, r.cost_source, r.fishbowl_avg_cost, r.qty_after], [0, 'fishbowl_avg', avg, 49])
+  }
+})
+
+test('10d. a cost above 0 is sent as given and Fishbowl\'s average is not read', async () => {
+  for (const source of ['skynet', 'fishbowl_std']) {
+    const fb = fakeFishbowl()
+    const r = await runInventoryAdd(fb, cmd({ cost_source: source }), ctx())
+    assert.deepEqual([fb.calls[0].body.unitCost, r.unit_cost, r.cost_source, r.fishbowl_avg_cost, avgReads(fb)], ['1.25', 1.25, source, null, 0])
+  }
+  assert.equal(costString(0.0375), '0.0375')
+  assert.equal(costString(1.5e-10), '0')
+  assert.equal(costString(-2), '0')
+})
+
+test('10e. the result carries unit_cost and cost_source when already done: the cost that add was sent at, or null with no layer', async () => {
+  const w = world()
+  await runInventoryAdd(fakeFishbowl(w), cmd(AVG), ctx())
+  const again = await runInventoryAdd(fakeFishbowl(w), cmd({ ...AVG, attempt: 2 }), ctx())
+  assert.deepEqual([again.already, again.unit_cost, again.cost_source, again.fishbowl_avg_cost], [true, 0.079681275, 'fishbowl_avg', null])
+  const fb = fakeFishbowl(world((x) => applyAdd(x, PART_ID, { location: { id: 3 }, quantity: '49', note: `x [SkyNet add ${ADD_ID}]`, trackingItems: [{ value: 'FLN-100267' }] })))
+  const r = await runInventoryAdd(fb, cmd({ attempt: 2 }), ctx())
+  assert.deepEqual([r.already, r.unit_cost, r.cost_source, avgReads(fb)], [true, null, 'skynet', 0])
+})
+
+test('10f. dry run: the result carries the cost it would send and its source; a fishbowl_avg dry run logs the average', async () => {
+  const lines = []
+  const log = { info: (m) => lines.push(m), warn: () => {}, error: () => {} }
+  const fb = fakeFishbowl()
+  const r = await runInventoryAdd(fb, cmd(AVG), ctx({ dryRun: true, log }))
+  assert.equal(fb.calls.length, 0)
+  assert.deepEqual([r.unit_cost, r.cost_source, r.fishbowl_avg_cost, r.would[0].body.unitCost], [0.079681275, 'fishbowl_avg', 0.079681275, '0.079681275'])
+  assert.match(lines.at(-1), /\(cost: Fishbowl average 0\.079681275 → sends 0\.079681275\)$/)
+  const none = fakeFishbowl(world((w) => { delete w.partcost[PART_ID] }))
+  await runInventoryAdd(none, cmd(AVG), ctx({ dryRun: true, log }))
+  assert.match(lines.at(-1), /"unitCost":"0".*\(cost: Fishbowl average none → sends 0\)$/)
+  const sky = await runInventoryAdd(fakeFishbowl(), cmd(), ctx({ dryRun: true, log }))
+  assert.deepEqual([sky.unit_cost, sky.cost_source, sky.fishbowl_avg_cost], [1.25, 'skynet', null])
+  assert.doesNotMatch(lines.at(-1), /Fishbowl average/)
 })

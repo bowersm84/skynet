@@ -2,7 +2,7 @@ import { useState, useEffect, useCallback } from 'react'
 import { Loader2, X, RotateCcw, Hand } from 'lucide-react'
 import { listClearanceAdds, retryClearanceAdd, markClearanceAddManual } from '../../lib/assembly'
 import {
-  splitClearanceAdds, clearanceStatusText, clearanceTone, clearanceReason, canRetry, costSourceText, fmtUnitCost,
+  splitClearanceAdds, clearanceStatusText, clearanceTone, clearanceReason, canRetry, costText,
   clearanceEmptyText, clearanceAt,
 } from '../../lib/assemblyClearanceMath'
 import { hasRole, isReadOnlyRole } from '../../lib/roles'
@@ -190,7 +190,7 @@ export default function ClearanceAdds({ profile, enabled }) {
                 <div key={r.id} className="px-4 py-1.5 flex items-center gap-3 flex-wrap text-xs">
                   <StatusChip row={r} />
                   <What row={r} />
-                  <span className="text-gray-400">{fmtUnitCost(r.unit_cost)}{costSourceText(r.cost_source) ? ` (${costSourceText(r.cost_source)})` : ''}</span>
+                  <span className="text-gray-400">{costText(r)}</span>
                   {r.in_fishbowl && <span className="text-green-400">in Fishbowl</span>}
                   {r.status === 'manual' && r.resolved_note && <span className="text-gray-500 truncate max-w-[280px]" title={r.resolved_note}>{r.resolved_note}</span>}
                   <span className="ml-auto text-gray-600">{clearanceAt(r) ? formatDateTime(clearanceAt(r)) : ''}</span>

@@ -27,7 +27,7 @@ import { syncShipmentLots, attachShipmentLots, sweepSince, syncShipsForSos } fro
 import { syncPurchasing, loadStatusNames, poWindowSince, changedSince } from './purchasing.mjs'
 import { FAMILIES, runFamily, sweepBoms, refreshMos } from './audit.mjs'
 import { makeGuard } from './guard.mjs'
-import { loadTagScope, syncTags, tagSweepDue } from './tags.mjs'
+import { loadTagScope, syncTags, withParts, tagSweepDue } from './tags.mjs'
 import { syncPostings } from './postings.mjs'
 import { readFishbowlVersion } from './fbVersion.mjs'
 
@@ -80,8 +80,9 @@ const HEARTBEAT_FAMILIES = ['picks', 'ships', 'mos', 'boms', 'tags', 'postings']
 // fb_sync_state.last_error through the heartbeat, so the banner turns red exactly as before 1.11.
 const LAST_ERROR_FAMILIES = ['so', 'reconcile', 'users', 'inventory']
 let clocks = null              // the last fb_get_family_cursors() reply: four cursors + tag / posting / sweep clocks
-let tagScope = null            // part ids on active BOMs (Labor excluded), refreshed hourly
+let tagScope = null            // part ids on active BOMs (Labor excluded) + parts added at clearance (90 days), refreshed hourly
 let tagScopeAt = 0
+const addedTagParts = new Set() // D-ASM-65: parts this bridge added stock to since it started; always in the scope
 let lastTagsRunAt = 0          // ms; end of the last successful tag poll (interval clock)
 let lastTagsPollAt = null      // ms; start of the last successful tag poll (the next delta's lower bound)
 let lastPostingsRunAt = 0
@@ -300,6 +301,11 @@ async function pushCycleGuarded() {
       refreshMo: (ids) => refreshMos(fb, sky, ids), removeMo: (ids) => sky.markMosRemoved(ids),
       // D-ASM-61: after a real post, one tags poll in the same cycle (the finished lot reaches the read-back now).
       refreshTags: () => tagsStep(),
+      // D-ASM-65: after a real inventory add, the part joins the scope (even on no active BOM) and the tags poll once.
+      refreshPartTags: (ids) => {
+        for (const id of ids) addedTagParts.add(Number(id))
+        return tagsStep()
+      },
     })
   } catch (e) {
     pushPausedUntil = Date.now() + PUSH_RETRY_MS
@@ -430,13 +436,13 @@ function tagsDue() {
 async function tagsStep() {
   if (!clocks) throw new Error('family clocks unavailable (fb_get_family_cursors has not answered yet)')
   if (!tagScope || Date.now() - tagScopeAt >= TAG_SCOPE_MS) {
-    tagScope = await loadTagScope(fb)
+    tagScope = await loadTagScope(fb, { sky, log }) // D-ASM-65: + parts added at clearance in the last 90 days
     tagScopeAt = Date.now()
   }
   const started = Date.now()
   const lastPoll = lastTagsPollAt ?? (clocks.tagsAt ? Date.parse(clocks.tagsAt) : null)
   const sweep = lastPoll === null || tagsSweepDue()
-  const r = await syncTags(fb, sky, { scope: tagScope, since: sweep ? null : fbDateTime(new Date(lastPoll - POLL_OVERLAP_MS)), log })
+  const r = await syncTags(fb, sky, { scope: withParts(tagScope, addedTagParts), since: sweep ? null : fbDateTime(new Date(lastPoll - POLL_OVERLAP_MS)), log })
   lastTagsPollAt = started
   lastTagsRunAt = Date.now()
   if (sweep) clocks.tagsSweepAt = new Date().toISOString()
@@ -648,7 +654,7 @@ async function main() {
   log.info(`pricing clocks: customers=${pricing.last_customers_at || 'never'} products=${pricing.last_products_at || 'never'} history=${pricing.last_history_at || 'never'} cursor=${pricing.history_cursor || 'none'} rules=${pricing.last_rules_at || 'never'} tree=${pricing.last_tree_at || 'never'} valuation=${pricing.last_valuation_at || 'never'}`)
   const gate = canPushFor(config)
   log.info(`fishbowl push: ${gate.ok ? 'ENABLED (real writes to Fishbowl)' : `dry run only (${gate.why})`}; auto=${config.push.autoEnabled}`)
-  log.info(`push kinds this bridge may execute (FB_PUSH_KINDS): ${config.push.kinds.join(', ') || 'none'} · MO writes (FB_MO_ENABLED): ${config.mo.enabled ? (config.mo.dryRun ? 'on, DRY RUN (FB_MO_DRY_RUN)' : 'ON') : 'off (forced dry run)'} · write prefix (FB_WRITE_PART_PREFIX): ${config.mo.writePartPrefix ? JSON.stringify(config.mo.writePartPrefix) : 'NOT SET — every MO command refused'} · automatic post (FB_WO_POST_ENABLED): ${config.mo.postEnabled ? 'ON' : 'off (forced dry run)'}, Fishbowl ${config.mo.postMinVersion} or later`)
+  log.info(`push kinds this bridge may execute (FB_PUSH_KINDS): ${config.push.kinds.join(', ') || 'none'} · MO writes (FB_MO_ENABLED): ${config.mo.enabled ? (config.mo.dryRun ? 'on, DRY RUN (FB_MO_DRY_RUN)' : 'ON') : 'off (forced dry run)'} · write prefix (FB_WRITE_PART_PREFIX): ${config.mo.writePartPrefix ? JSON.stringify(config.mo.writePartPrefix) : 'NOT SET — every MO command refused'} · automatic post (FB_WO_POST_ENABLED): ${config.mo.postEnabled ? 'ON' : 'off (forced dry run)'}, Fishbowl ${config.mo.postMinVersion} or later · inventory add (FB_INV_ADD_ENABLED): ${config.mo.invAddEnabled ? 'ON' : 'off (forced dry run)'}, Fishbowl ${config.mo.invAddMinVersion} or later`)
   if (backfill) {
     try {
       await backfillPricing()

@@ -1,8 +1,9 @@
 // push.test.mjs — the gate, the dispatch table and the executor loop, no I/O. Run: node --test src/
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { canPushFor, importsFor, runPushCommands, kindEnabled, moFenceRefusal, resetMoHalt, moHaltState, woPostGate } from './push.mjs'
+import { canPushFor, importsFor, runPushCommands, kindEnabled, moFenceRefusal, resetMoHalt, moHaltState, woPostGate, invAddGate } from './push.mjs'
 import { fakeFishbowl, world, cmd as woPostCmd } from './woPostFake.mjs'
+import { fakeFishbowl as addFishbowl, world as addWorld, cmd as addCmd, applyAdd, PART_ID } from './inventoryAddFake.mjs'
 
 const names = { product: 'Product-Pricing', rules: 'Pricing-Rules', treeCategories: 'Product-Tree-Categories', tree: 'Product-Tree', groups: 'Customer-Group-Relations' }
 const cfg = (over = {}) => ({ sb: { url: 'https://luzungoqfuplspzbqctb.supabase.co' }, push: { enabled: true, allowedSbHost: 'luzungoqfuplspzbqctb.supabase.co' }, importNames: names, host: 'test', version: 'x', ...over })
@@ -191,5 +192,90 @@ test('D-ASM-62: a wo_post refused for a lot in another location sets no halt; th
   assert.deepEqual([finished[1].id, finished[1].ok, finished[1].result.fb_mo_id, finished[1].result.status], [72, true, 5800, 'Issued'])
   assert.deepEqual(both.calls, ['POST /api/picks/21700/start', 'POST /api/legacy/external/GetPickRq',
     'POST /api/manufacture-orders', 'POST /api/manufacture-orders/5800/issue'])
+  resetMoHalt()
+})
+
+// ── S17 D3a (D-ASM-65): inventory_add through the executor ────────────────────────────────────────────────────
+const addCfg = (mo = {}, kinds = ['mo_create', 'mo_cancel', 'mo_close_short', 'wo_post', 'inventory_add']) =>
+  postCfg({ invAddEnabled: true, invAddMinVersion: '26.11', invAddTimeoutMs: 60000, ...mo }, kinds)
+
+test('inventory_add not in FB_PUSH_KINDS is finished failed, never executed', async () => {
+  resetMoHalt()
+  const finished = []
+  const fb = addFishbowl()
+  await runPushCommands(fb, queueOf([addCmd()], finished), { cfg: addCfg({}, ['mo_create', 'wo_post']), log: quiet, max: 3, fishbowlVersion: '26.11' })
+  assert.deepEqual([finished[0].ok, finished[0].error, finished[0].result.executed], [false, 'kind not enabled on this bridge: inventory_add', false])
+  assert.equal(fb.calls.length + fb.queries.length, 0)
+})
+
+test('the add gate: FB_MO_ENABLED, then FB_MO_DRY_RUN, then FB_INV_ADD_ENABLED; off -> a forced dry run with the reason, nothing sent', async () => {
+  resetMoHalt()
+  assert.deepEqual(invAddGate(addCfg({ enabled: false })), { write: false, why: 'FB_MO_ENABLED is not true' })
+  assert.deepEqual(invAddGate(addCfg({ dryRun: true })), { write: false, why: 'FB_MO_DRY_RUN is true' })
+  assert.deepEqual(invAddGate(addCfg({ invAddEnabled: false })), { write: false, why: 'FB_INV_ADD_ENABLED is not true' })
+  assert.deepEqual(invAddGate(addCfg({ postEnabled: false })), { write: true, why: null }) // the post switch is not the add's
+  assert.deepEqual(invAddGate(addCfg()), { write: true, why: null })
+  const finished = []
+  const fb = addFishbowl()
+  const parts = []
+  await runPushCommands(fb, queueOf([addCmd()], finished), { cfg: addCfg({ invAddEnabled: false }), log: quiet, max: 3, fishbowlVersion: '26.11',
+    refreshPartTags: async (ids) => { parts.push(...ids) } })
+  assert.deepEqual([finished[0].ok, finished[0].result.dry_run, finished[0].result.forced, finished[0].result.reason], [true, true, true, 'FB_INV_ADD_ENABLED is not true'])
+  assert.equal(finished[0].result.would.length, 1)
+  assert.equal(fb.calls.length, 0)
+  assert.deepEqual(parts, [])
+})
+
+test('a real add finishes done with the result and re-reads that part\'s tags once; the version reaches the handler', async () => {
+  resetMoHalt()
+  const finished = []
+  const parts = []
+  const lines = []
+  const log = { ...quiet, info: (m) => lines.push(m) }
+  const fb = addFishbowl()
+  await runPushCommands(fb, queueOf([addCmd()], finished), { cfg: addCfg(), log, max: 3, fishbowlVersion: '26.11',
+    refreshTags: async () => { throw new Error('the add re-reads its own part, not the whole scope') }, refreshPartTags: async (ids) => { parts.push(...ids) } })
+  assert.deepEqual([finished[0].ok, finished[0].result.dry_run, finished[0].result.qty_before, finished[0].result.qty_after, finished[0].result.already], [true, false, 0, 49, false])
+  assert.deepEqual(parts, [PART_ID])
+  assert.ok(lines.includes('push #71 inventory_add: done — SKYTEST-STUD lot FLN-100267 × 49 at 1.25 into location 3 (on hand 0 → 49)'), lines.join('\n'))
+  finished.length = 0
+  await runPushCommands(addFishbowl(), queueOf([addCmd()], finished), { cfg: addCfg(), log: quiet, max: 3, fishbowlVersion: '25.9' })
+  assert.deepEqual([finished[0].ok, /Fishbowl is version 25\.9/.test(finished[0].error), finished[0].result.halted], [false, true, false])
+  assert.equal(moHaltState(), null)
+})
+
+test('an add already in Fishbowl finishes done with already, sends nothing and re-reads nothing', async () => {
+  resetMoHalt()
+  const finished = []
+  const parts = []
+  const lines = []
+  const fb = addFishbowl(addWorld((w) => applyAdd(w, PART_ID, { location: { id: 3 }, quantity: '49', note: `x [SkyNet add ${addCmd().payload.add_id}]`, trackingItems: [{ value: 'FLN-100267' }] })))
+  await runPushCommands(fb, queueOf([addCmd()], finished), { cfg: addCfg(), log: { ...quiet, info: (m) => lines.push(m) }, max: 3, fishbowlVersion: '26.11',
+    refreshPartTags: async (ids) => { parts.push(...ids) } })
+  assert.deepEqual([finished[0].ok, finished[0].result.already, fb.calls.length, parts.length], [true, true, 0, 0])
+  assert.ok(lines.some((l) => /^push #71 inventory_add: done — .* · already added$/.test(l)), lines.join('\n'))
+})
+
+test('a refused add (nothing changed) sets no halt; an add Fishbowl answered unexpectedly halts MO and post commands too', async () => {
+  resetMoHalt()
+  const finished = []
+  const refusedFb = addFishbowl(addWorld((w) => { w.answer = () => ({ status: 400, body: { message: 'nope' } }) }))
+  await runPushCommands(refusedFb, queueOf([addCmd()], finished), { cfg: addCfg(), log: quiet, max: 3, fishbowlVersion: '26.11' })
+  assert.deepEqual([finished[0].ok, finished[0].result.halted, moHaltState()], [false, false, null])
+  assert.match(finished[0].error, /Fishbowl refused the add .* \(400\): nope\. Nothing was added/)
+
+  finished.length = 0
+  const odd = addFishbowl(addWorld((w) => { w.answer = (body, x, id) => { applyAdd(x, id, { ...body, quantity: '1' }); return { status: 200, body: '' } } }))
+  const postFb = fakeFishbowl()
+  const both = { calls: [], query: (sql) => (/inventorylog|FROM part p WHERE p\.num|trackingtext tt ON tt\.tagId = tag\.id AND tt\.partTrackingId = 1\s+WHERE tag\.partId/.test(sql) ? odd.query(sql) : postFb.query(sql)),
+    call(method, path, body, t) { this.calls.push(`${method} ${path}`); return /inventory\/add$/.test(path) ? odd.call(method, path, body, t) : postFb.call(method, path, body, t) } }
+  await runPushCommands(both, queueOf([addCmd(), woPostCmd(), addCmd({ add_id: '11111111-2222-4333-8444-555555555555' })], finished), { cfg: addCfg(), log: quiet, max: 3, fishbowlVersion: '26.11' })
+  assert.deepEqual(finished.map((f) => f.ok), [false, false, false])
+  assert.equal(finished[0].result.halted, true)
+  assert.match(finished[0].error, /do not add this lot again/)
+  assert.equal(moHaltState().id, 71)
+  assert.match(finished[1].error, /MO writes are stopped on this bridge since command #71/)
+  assert.match(finished[2].error, /MO writes are stopped on this bridge since command #71/)
+  assert.deepEqual(both.calls, [`POST /api/parts/${PART_ID}/inventory/add`]) // the post and the second add sent nothing
   resetMoHalt()
 })

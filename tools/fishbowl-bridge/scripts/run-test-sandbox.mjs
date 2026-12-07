@@ -16,11 +16,12 @@ try { target = sandboxTarget() } catch (e) { console.error(`run-test-sandbox: ${
 process.env.FB_HOST = target.host
 process.env.FB_PORT = String(target.port)
 
-process.env.FB_PUSH_KINDS = 'mo_create,mo_cancel,mo_close_short,wo_post' // no pricing kind
+process.env.FB_PUSH_KINDS = 'mo_create,mo_cancel,mo_close_short,wo_post,inventory_add' // no pricing kind
 process.env.FB_PUSH_ENABLED = 'false'                                    // the pricing switch stays off
 process.env.FB_PUSH_AUTO = 'false'                                       // queue no pricing push on TEST
 process.env.FB_MO_ENABLED = 'true'
 process.env.FB_WO_POST_ENABLED = 'true'
+process.env.FB_INV_ADD_ENABLED = 'true'                                  // S17 D3a (D-ASM-65); --dry-run still writes nothing
 process.env.FB_MO_DRY_RUN = process.argv.includes('--dry-run') ? 'true' : 'false'
 process.env.FB_WRITE_PART_PREFIX = 'SKYTEST-'
 process.env.FB_TAGS_INTERVAL_MS = '60000'

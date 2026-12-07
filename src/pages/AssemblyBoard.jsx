@@ -5,6 +5,7 @@ import { hasRole } from '../lib/roles'
 import {
   listOpenRequests, listBoard, listAssemblers, lastBuildQty, tagLotsForPart,
   searchAssemblyParts, createBuild, assignBuild, cancelBuild, reworkLot, linkBuildMo, retryBuildMo, listSentBack,
+  listWaitingWorkOrders, createBuildForWo,
   BUILD_STATUS_LABELS, BUILD_KIND_LABELS, POST_STATUS_LABELS, PRIORITIES, ACTIVE_BUILD_STATUSES,
 } from '../lib/assembly'
 import { getSettings } from '../lib/appSettings'
@@ -13,7 +14,9 @@ import { Avatar } from '../components/AvatarPicker'
 import { formatDateShort, formatDateTime } from '../lib/fishbowl'
 import PostCards, { MoChip, LinkMoDialog } from '../components/assembly/PostCards'
 import ReleaseReviewDialog from '../components/assembly/ReleaseReviewDialog'
+import ClearanceAdds from '../components/assembly/ClearanceAdds'
 import { releasedMessage } from '../lib/assemblyReviewMath'
+import { workOrderLine } from '../lib/assemblyClearanceMath'
 
 // AssemblyBoard — S17 Batch B (D-ASM-04 / D-ASM-20 / D-ASM-31), revised in B2 (D-ASM-32). Jody's office board: Order
 // Queue lines dispositioned Assembly arrive as requests grouped by part; a build is created from them (or from
@@ -73,6 +76,8 @@ export default function AssemblyBoard({ profile }) {
   const [postCount, setPostCount] = useState(null)   // S17 D1: cards still waiting for Ashley
   const [linkFor, setLinkFor] = useState(null)       // S17 D1: a build → Link MO dialog
   const [createError, setCreateError] = useState(null) // D-ASM-56: the server's sentence, shown in the New build dialog
+  const [waiting, setWaiting] = useState([])         // S17 D3a (D-ASM-65): work orders waiting for a build
+  const [waitError, setWaitError] = useState(null)   // { woaId, message }: why Create build failed, on that row
 
   const load = useCallback(async () => {
     try {
@@ -84,6 +89,8 @@ export default function AssemblyBoard({ profile }) {
       let sentBack = {}
       try { sentBack = await listSentBack(open) } catch (e) { console.warn('send-back read failed:', e?.message || e) }
       setBuilds(bd.map((b) => (sentBack[b.id] ? { ...b, ...sentBack[b.id] } : b)))
+      // D-ASM-65: work orders whose build could not be created by itself. Its own try, like the send-back read.
+      try { setWaiting(await listWaitingWorkOrders()) } catch (e) { console.warn('waiting work orders read failed:', e?.message || e) }
       setAssemblers(as)
       setSettings(st)
       const ids = [...new Set(rq.map((r) => r.part_id).filter(Boolean))]
@@ -116,6 +123,21 @@ export default function AssemblyBoard({ profile }) {
       await load()
     } catch (e) {
       setCreateError(e?.message || String(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  // D-ASM-65: create a waiting work order's build. The server's sentence on failure is shown on that row.
+  const createForWo = async (w) => {
+    setBusy(true)
+    setWaitError(null)
+    try {
+      await createBuildForWo(w.work_order_assembly_id)
+      setStatus({ type: 'success', message: `Build created for ${w.wo_number}.` })
+      await load()
+    } catch (e) {
+      setWaitError({ woaId: w.work_order_assembly_id, message: e?.message || String(e) })
     } finally {
       setBusy(false)
     }
@@ -229,6 +251,34 @@ export default function AssemblyBoard({ profile }) {
             )}
           </section>
 
+          {/* S17 D3a (D-ASM-65): work orders whose components are all cleared but whose build could not be made by itself */}
+          {waiting.length > 0 && (
+            <section className="bg-gray-900 rounded-lg border border-amber-900/60">
+              <div className="px-4 py-3 border-b border-gray-800 flex items-center gap-2">
+                <h3 className="text-white font-semibold">Work orders waiting for a build</h3>
+                <span className="text-xs text-gray-600">{waiting.length}</span>
+                <span className="text-xs text-gray-500 ml-auto">Every component is cleared; the build could not be created by itself</span>
+              </div>
+              <div className="divide-y divide-gray-800">
+                {waiting.map((w) => (
+                  <div key={w.work_order_assembly_id} className="px-4 py-2 text-sm space-y-1">
+                    <div className="flex items-center gap-3 flex-wrap">
+                      <span className="font-mono text-white">{w.wo_number}</span>
+                      {w.customer && <span className="text-gray-300">{w.customer}</span>}
+                      <span className="font-mono text-xs text-gray-400">{w.due_date ? `due ${formatDateShort(w.due_date)}` : 'no due date'}</span>
+                      <span className="font-mono text-gray-200">{w.part_number || '—'} <span className="text-gray-500">× {fmtQty(w.quantity)}</span></span>
+                      <button disabled={busy} onClick={() => createForWo(w)} className={`${btnPrimary} ml-auto`}>
+                        {busy && <Loader2 size={12} className="animate-spin" />} Create build
+                      </button>
+                    </div>
+                    <div className="text-xs text-amber-300">{w.build_block_reason}</div>
+                    {waitError?.woaId === w.work_order_assembly_id && <CreateError message={waitError.message} />}
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
+
           {/* 2. Builds by assembler */}
           <section>
             <div className="flex items-center gap-2 mb-2">
@@ -282,6 +332,9 @@ export default function AssemblyBoard({ profile }) {
               <PostCards profile={profile} compact onCount={setPostCount} />
             </div>
           </section>
+
+          {/* S17 D3a (D-ASM-65): machined lots added to Fishbowl when Roger clears them */}
+          <ClearanceAdds profile={profile} enabled={settings.fb_clearance_add_enabled} />
         </>
       )}
 
@@ -328,6 +381,7 @@ function BuildCard({ build: b, lotPrefix, busy, onAssign, onCancel, onRelease, o
         {b.priority !== 'normal' && <Chip className={p.className} style={p.style}>{b.priority}</Chip>}
       </div>
       <div className="font-mono text-gray-200">{b.part_number} <span className="text-gray-500">× {fmtQty(b.quantity)}</span></div>
+      {b.wo_number && <div className="text-gray-400 truncate" title={workOrderLine(b)}>{workOrderLine(b)}</div>}
       <div className="flex items-center gap-2 flex-wrap text-gray-400">
         <span>{BUILD_STATUS_LABELS[b.status] || b.status}</span>
         {Number(b.minutes_total) > 0 && <span>· {Math.round(Number(b.minutes_total))} min</span>}

@@ -288,6 +288,64 @@ two servers number their records apart from 2026-11-24 on, and mixing them would
 `scripts/try-wo-post.mjs` drives the same handlers against the sandbox with no SkyNet (`mo`, `post … [--dry-run]
 [--pick-only]`, `cancel`, `facts`; MO numbers `SBX-D2A-…`, `SKYTEST-` parts only).
 
+### Machined lots to Fishbowl (v1.14, S17 D3a, D-ASM-65)
+**What is added, and when.** When Roger clears a machined lot (his finishing-batch approval, or for an outsourced job
+the last outside step back), SkyNet writes a row in `fb_clearance_adds` and queues an `inventory_add` command
+(migration `2026-12-07_S17_D3a_machined_orders.sql`, `_fb_clearance_try_queue`): the part, its finishing lot (FLN), his
+good count, Receiving (location 3), at `parts.unit_cost` when above zero, else Fishbowl's standard cost. Nothing waits
+for TCO. A row SkyNet cannot send (no lot, more than one lot, no cost, Fishbowl too old, switch off) is **held** with
+its reason; the Assembly Board's "Machined lots to Fishbowl" list shows it. Only parts inside the write fence are
+queued. Payload:
+`{ add_id, source, job_number, wo_number, part_number, lot, quantity, unit_cost, cost_source, location_id, note, min_version, attempt, write_part_prefix }`.
+
+**The call.** `src/inventoryAdd.mjs` sends one call, with the body probes 1 and 2 proved on the 26.11 sandbox
+(`Docs/probes/2026-11-24_sandbox_fulfill_probe_results.md` route B, `..._cost_control_probe_results.md` T2):
+
+    POST /api/parts/:partId/inventory/add
+    { "location": { "id": 3 }, "quantity": "49", "uom": { "id": 1 }, "unitCost": "1.25",
+      "note": "SkyNet J-000427 WO-2612-0001 [SkyNet add <add_id>]",
+      "trackingItems": [ { "partTracking": { "id": 1 }, "value": "FLN-100267" } ] }
+
+Quantity and cost go as strings. The note is cut to `inventorylog.info`'s 100 characters, keeping the
+`[SkyNet add <add_id>]` tag whole. Never `rawGoods`, never `GET /api/picks/:id`.
+
+**Order of work.** Every check that can refuse runs before the write: the payload (add_id a uuid, part and lot set,
+lot within 256 characters, whole quantity above 0, cost above 0, whole location id, attempt ≥ 1); the fence (as for
+the MO commands; the part number must start with the prefix); the version (known, ≥ `FB_INV_ADD_MIN_VERSION` and ≥ the
+payload's `min_version`); the part by SQL (there, active, an inventory part, tracked by lot number only, UOM id 1); the
+location (there, active). Then the **already-done check**: Fishbowl keeps the add's note in `inventorylog.info`
+(typeId 64, read on the sandbox 2026-12-07), so an `inventorylog` row for the part carrying this add's tag means an
+earlier attempt went through — the command finishes done with `already: true` and nothing is sent. Then the lot's
+on-hand in the location (sum of its tags) is read, the add is sent, and the on-hand is read again.
+
+**Outcomes.** 2xx and on hand = before + quantity: done, with `qty_before`, `qty_after`, `tag_id`,
+`inventory_log_id`; the part joins the tags scope and the tags poll runs once, so SkyNet sees the lot in the same
+cycle. 2xx with anything else, or a refusal / no answer **and** the on-hand changed, or the read afterwards failing:
+`MoUnexpected` — "The add went through in Fishbowl but what Fishbowl shows afterwards differs … do not add this lot
+again" — which **halts** MO, work-order and add writes on the bridge until it is restarted. A refusal (not 2xx) or a
+timeout with the on-hand unchanged: the command fails with Fishbowl's message and **no halt**. Every refusal before
+the write fails the command with the reason and no halt. SkyNet's trigger then sets the row done or failed.
+
+**No automatic retry, ever.** A person presses Retry on the Assembly Board (`fb_clearance_add_retry`, a new attempt and
+a new idempotency key), and the retry's already-done check guards against an add that went through after all; or a
+person adds the lot by hand in Fishbowl and marks the row "Added by hand" with a note.
+
+**Switches.** SkyNet: `fb_clearance_add_enabled` (PROD off). Bridge: `inventory_add` in `FB_PUSH_KINDS`,
+`FB_MO_ENABLED=true`, and `FB_INV_ADD_ENABLED=true` — without the last, an `inventory_add` command is a forced dry run
+(the row shows failed with the reason); `FB_INV_ADD_MIN_VERSION` (default 26.11); `FB_INV_ADD_TIMEOUT_MS` (default
+60000); `FB_WRITE_PART_PREFIX` as above.
+
+**Tags scope.** From 1.14 the tags scope is the active-BOM parts plus every part with a row in `fb_clearance_adds` in
+the last 90 days (read through the bridge's SkyNet sign-in; a failed read only warns), plus any part the bridge added
+stock to since it started — a machined part used on no BOM still mirrors.
+
+**TEST.** `run-test-sandbox.mjs` adds `inventory_add` to `FB_PUSH_KINDS` and sets `FB_INV_ADD_ENABLED=true`
+(`--dry-run` still writes nothing). `scripts/try-inventory-add.mjs` drives the handler against the sandbox with no
+SkyNet, **dry run unless `--write`**:
+`FB_SANDBOX_URL=http://<sandbox>:2456 node scripts/try-inventory-add.mjs SKYTEST-STUD SBX-D3-0001 1 1.25 3`
+(`SKYTEST-` parts and `SBX-` lots only; `--add-id=<uuid>` reruns an earlier add to see its already-done check; run log
+`logs/try-inventory-add.jsonl`, redacted).
+
 ## Setup (dev PC against TEST, or the Fishbowl server against PROD)
 1. `cd tools/fishbowl-bridge && npm install`
 2. Copy `.env.example` to `.env` and fill in `FB_PASS`, `SB_ANON_KEY`, `SB_BRIDGE_PASSWORD` (and `SB_URL` for PROD).

@@ -206,6 +206,14 @@ export class SkyNet {
     return this.pagedRows('fb_tags', 'fb_tag_id, fb_part_id', 'fb_tag_id', (b) => b.is('removed_at', null))
   }
 
+  // Bridge 1.14 (S17 D3a, D-ASM-65): the part numbers SkyNet added (or meant to add) to Fishbowl at clearance in the
+  // last `days` days — the tag mirror's scope takes them too. fb_clearance_adds is SELECT-able by authenticated.
+  async clearanceAddPartNums(days = 90) {
+    const since = new Date(Date.now() - days * 86400000).toISOString()
+    const rows = await this.pagedRows('fb_clearance_adds', 'id, part_number', 'id', (b) => b.gte('created_at', since))
+    return [...new Set(rows.map((r) => String(r.part_number ?? '').trim()).filter(Boolean))]
+  }
+
   // The pricing pollers' own clocks, read once at start-up. fb_sync_state is SELECT-able by authenticated.
   async pricingState() {
     await this.ensureSignedIn()

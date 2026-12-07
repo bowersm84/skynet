@@ -124,6 +124,12 @@ export default function ReleaseReviewDialog({ build, lotPrefix = '', canAct, onC
           <h3 className="text-white font-semibold">Review before release — {build.build_number}</h3>
           <button onClick={onClose} className="text-gray-500 hover:text-white" aria-label="Close"><X size={16} /></button>
         </div>
+        {/* S17 D3a (D-ASM-65): a build made from a work order — what releasing it does */}
+        {build.wo_number && (
+          <div className="px-4 py-2 border-b border-gray-800 text-sm text-sky-200 bg-sky-950/30">
+            Work order {build.wo_number} — releasing posts this build to Fishbowl, fills the customer order by the good count, and sends the work order to TCO for its paperwork.
+          </div>
+        )}
 
         <div className="p-4 space-y-5 overflow-y-auto">
           {!review && !loadError && <div className="text-sm text-gray-400 flex items-center gap-2"><Loader2 size={14} className="animate-spin" /> Loading the review…</div>}

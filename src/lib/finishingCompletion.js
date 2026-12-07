@@ -7,6 +7,7 @@ import { componentNextStatus } from './assemblyRouting'
 // ASSEMBLY_MODULE is off, with no extra query, so PROD is unchanged until cutover. Every completion path calls this:
 // resolveNextStatusAfterFinishing below, ComplianceReview's three approve paths and OutsourcedJobs' return and
 // cancel paths.
+// S17 D3a (D-ASM-65): from D-ASM-65 the server sends a component job that feeds a live work order assembly to ready_for_assembly while app_settings.assembly_wo_builds_enabled is on, whatever this returns.
 export async function assemblyNextStatus(jobId) {
   if (!FEATURES.ASSEMBLY_MODULE) return 'pending_tco'
   const { data: job } = await supabase

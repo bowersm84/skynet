@@ -12,6 +12,7 @@ import { syncProducts, syncCustomers } from './pricing.mjs'
 import { syncProductTree, syncPricingRules } from './rulesTree.mjs'
 import { MO_KINDS, runMoCommand } from './mo.mjs'
 import { WO_POST_KIND, runWoPost } from './woPost.mjs'
+import { INVENTORY_ADD_KIND, runInventoryAdd } from './inventoryAdd.mjs'
 
 // D-ASM-23 dispatch table: kind -> the Fishbowl import name(s) to post, in order (configurable because the names
 // are Fishbowl's), and the mirror to re-read after a real push. It is resolved inside the handler's try, so a kind
@@ -69,9 +70,21 @@ export function woPostGate(cfg) {
   return { write: true, why: null }
 }
 
-async function runMo(fb, sky, cmd, { cfg, log, refreshMo, removeMo, refreshTags, fishbowlVersion }) {
+// S17 D3a (D-ASM-65): inventory_add has the MO gate and then its own switch, FB_INV_ADD_ENABLED. It shares the MO halt:
+// after an add Fishbowl answered unexpectedly, MO, work-order and add writes all stop until the bridge restarts.
+export function invAddGate(cfg) {
+  const g = moGate(cfg)
+  if (!g.write) return g
+  if (!cfg.mo?.invAddEnabled) return { write: false, why: 'FB_INV_ADD_ENABLED is not true' }
+  return { write: true, why: null }
+}
+
+const addLine = (r) => `${r.part_number ?? '?'} lot ${r.lot ?? '?'} × ${r.quantity ?? '?'} at ${r.unit_cost ?? '?'} into location ${r.location_id ?? '?'} (on hand ${r.qty_before ?? '?'} → ${r.qty_after ?? '?'})${r.already ? ' · already added' : ''}`
+
+async function runMo(fb, sky, cmd, { cfg, log, refreshMo, removeMo, refreshTags, refreshPartTags, fishbowlVersion }) {
   const isPost = cmd.kind === WO_POST_KIND
-  const gate = isPost ? woPostGate(cfg) : moGate(cfg)
+  const isAdd = cmd.kind === INVENTORY_ADD_KIND
+  const gate = isPost ? woPostGate(cfg) : isAdd ? invAddGate(cfg) : moGate(cfg)
   const dryRun = Boolean(cmd.dry_run) || !gate.write
   const base = { dry_run: dryRun, forced: !cmd.dry_run && !gate.write, reason: !cmd.dry_run && !gate.write ? gate.why : null, host: cfg.host, version: cfg.version }
   if (moHalt) {
@@ -82,7 +95,9 @@ async function runMo(fb, sky, cmd, { cfg, log, refreshMo, removeMo, refreshTags,
   }
   let result
   try {
-    const out = isPost ? await runWoPost(fb, cmd, { cfg, log, dryRun, fishbowlVersion }) : await runMoCommand(fb, cmd, { cfg, log, dryRun })
+    const out = isPost ? await runWoPost(fb, cmd, { cfg, log, dryRun, fishbowlVersion })
+      : isAdd ? await runInventoryAdd(fb, cmd, { cfg, log, dryRun, fishbowlVersion })
+        : await runMoCommand(fb, cmd, { cfg, log, dryRun })
     result = { ...out, ...base }
   } catch (e) {
     if (e.halt) moHalt = { id: cmd.id, message: e.message }
@@ -91,7 +106,9 @@ async function runMo(fb, sky, cmd, { cfg, log, refreshMo, removeMo, refreshTags,
     try { await sky.pushFinish(cmd.id, false, { ...base, halted: Boolean(e.halt) }, msg.slice(0, 2000)) } catch (e2) { log.error(`push #${cmd.id}: could not record failure: ${e2.message}`) }
     return
   }
-  if (isPost) {
+  if (isAdd) {
+    log.info(`push #${cmd.id} ${cmd.kind}: ${dryRun && !result.already ? `DRY RUN${base.forced ? ` (forced: ${base.reason})` : ''}` : 'done'} — ${addLine(result)}`)
+  } else if (isPost) {
     log.info(`push #${cmd.id} ${cmd.kind}: ${dryRun ? `DRY RUN${base.forced ? ` (forced: ${base.reason})` : ''}` : 'done'} — MO ${result.mo_number ?? '?'}${result.fb_mo_id ? ` (id ${result.fb_mo_id})` : ''} · produced ${result.produced} · scrapped ${result.scrapped} · lot ${result.finished_lot}${result.resumed ? ' · resumed' : ''}${result.already ? ' · already posted' : ''}`)
   } else {
     log.info(`push #${cmd.id} ${cmd.kind}: ${dryRun ? `DRY RUN${base.forced ? ` (forced: ${base.reason})` : ''}` : 'done'} — MO ${result.mo_number ?? '?'}${result.fb_mo_id ? ` (id ${result.fb_mo_id})` : ''}${result.status ? ` · ${result.status}` : ''}${'created' in result ? ` · created ${result.created}` : ''}${'deleted' in result ? ` · deleted ${result.deleted}` : ''}${'closed' in result ? ` · closed ${result.closed}` : ''}`)
@@ -114,6 +131,11 @@ async function runMo(fb, sky, cmd, { cfg, log, refreshMo, removeMo, refreshTags,
   // without waiting for the next tags interval. A failure only logs.
   if (isPost && !dryRun && refreshTags) {
     try { await refreshTags() } catch (e) { log.warn(`push #${cmd.id}: tags refresh after the post failed (the next tags poll will catch up): ${e.message}`) }
+  }
+  // D-ASM-65: after a real add, that part's tags are re-read in the same cycle, whether or not the part is on an active
+  // BOM, so SkyNet sees the lot in the mirror. A failure only logs.
+  if (isAdd && !dryRun && !result.already && result.fb_part_id && refreshPartTags) {
+    try { await refreshPartTags([result.fb_part_id]) } catch (e) { log.warn(`push #${cmd.id}: tags refresh of part ${result.fb_part_id} after the add failed (the next tags poll will catch up): ${e.message}`) }
   }
 }
 
@@ -138,7 +160,7 @@ function rowsOf(payload, key) {
 }
 
 // Runs at most `max` queued commands. Never throws for a Fishbowl error: that is recorded on the command.
-export async function runPushCommands(fb, sky, { cfg, log, max = 3, refreshMo = null, removeMo = null, refreshTags = null, fishbowlVersion = null } = {}) {
+export async function runPushCommands(fb, sky, { cfg, log, max = 3, refreshMo = null, removeMo = null, refreshTags = null, refreshPartTags = null, fishbowlVersion = null } = {}) {
   let ran = 0
   for (; ran < max; ran++) {
     const cmd = await sky.pushNext(cfg.host)
@@ -149,8 +171,8 @@ export async function runPushCommands(fb, sky, { cfg, log, max = 3, refreshMo = 
       try { await sky.pushFinish(cmd.id, false, { executed: false, host: cfg.host, version: cfg.version }, msg) } catch (e2) { log.error(`push #${cmd.id}: could not record failure: ${e2.message}`) }
       continue
     }
-    if (MO_KINDS.has(cmd.kind) || cmd.kind === WO_POST_KIND) {
-      await runMo(fb, sky, cmd, { cfg, log, refreshMo, removeMo, refreshTags, fishbowlVersion })
+    if (MO_KINDS.has(cmd.kind) || cmd.kind === WO_POST_KIND || cmd.kind === INVENTORY_ADD_KIND) {
+      await runMo(fb, sky, cmd, { cfg, log, refreshMo, removeMo, refreshTags, refreshPartTags, fishbowlVersion })
       continue
     }
     const gate = canPushFor(cfg)

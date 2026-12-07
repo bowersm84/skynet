@@ -221,3 +221,28 @@ export const linkBuildMo = (buildId, moNumber) => rpc('assembly_build_link_mo', 
 export const retryBuildMo = (buildId) => rpc('assembly_build_mo_retry', { p_build_id: buildId })
 // S17 D2a (D-ASM-61): ask the bridge to post the build again after a failed automatic post.
 export const retryBuildPost = (buildId) => rpc('assembly_build_post_retry', { p_build_id: buildId })
+// ── Machined orders (S17 D3a, D-ASM-65) ─────────────────────────────────────
+// Work orders whose last component is cleared but whose assembly build could not be created by itself, with the reason.
+export async function listWaitingWorkOrders() {
+  const { data, error } = await supabase.from('v_assembly_wo_waiting').select('*').order('due_date', { ascending: true, nullsFirst: false })
+  if (error) throw error
+  return data || []
+}
+// Create a waiting work order's build now (admin / assembly). → the new build's id; raises the reason when it cannot.
+export const createBuildForWo = (woaId) => rpc('assembly_build_create_for_wo', { p_woa_id: woaId })
+
+// Machined lots to Fishbowl: every add needing attention (held / failed) or still with the bridge (queued), plus the
+// last `days` days of the rest, newest first.
+export async function listClearanceAdds({ days = 7 } = {}) {
+  const since = new Date(Date.now() - days * 86400000).toISOString()
+  const { data, error } = await supabase.from('v_fb_clearance_adds').select('*')
+    .or(`needs_attention.eq.true,status.eq.queued,created_at.gte.${since},queued_at.gte.${since},done_at.gte.${since},resolved_at.gte.${since}`)
+    .order('created_at', { ascending: false })
+    .limit(500)
+  if (error) throw error
+  return data || []
+}
+// Ask again (admin / compliance / assembly). → { status, hold_reason }
+export const retryClearanceAdd = (id) => rpc('fb_clearance_add_retry', { p_id: id })
+// A person added the lot in Fishbowl by hand; the note says what (lot and quantity).
+export const markClearanceAddManual = (id, note) => rpc('fb_clearance_add_mark_manual', { p_id: id, p_note: note })

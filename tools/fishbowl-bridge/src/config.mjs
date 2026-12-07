@@ -41,7 +41,7 @@ const list = (k, d) => {
 }
 
 export const config = {
-  version: '1.13.0',
+  version: '1.14.0',
   host: os.hostname(),
   fb: {
     host: process.env.FB_HOST || '192.168.1.251',
@@ -133,6 +133,14 @@ export const config = {
     postEnabled: String(process.env.FB_WO_POST_ENABLED ?? '').trim().toLowerCase() === 'true',
     postMinVersion: String(process.env.FB_WO_POST_MIN_VERSION ?? '26.11').trim() || '26.11',
     postTimeoutMs: num('FB_WO_POST_TIMEOUT_MS', 120000),
+    // S17 D3a (D-ASM-65): a cleared machined lot added to Fishbowl inventory (kind inventory_add). A second switch on top
+    // of FB_MO_ENABLED; the write fence (FB_WRITE_PART_PREFIX) applies to the part number.
+    //   FB_INV_ADD_ENABLED      only the literal `true` lets an inventory_add command write; otherwise it runs as a forced dry run
+    //   FB_INV_ADD_MIN_VERSION  the lowest Fishbowl version the handler will add to (default 26.11, the proven one)
+    //   FB_INV_ADD_TIMEOUT_MS   ceiling for the add call (default 60000)
+    invAddEnabled: String(process.env.FB_INV_ADD_ENABLED ?? '').trim().toLowerCase() === 'true',
+    invAddMinVersion: String(process.env.FB_INV_ADD_MIN_VERSION ?? '26.11').trim() || '26.11',
+    invAddTimeoutMs: num('FB_INV_ADD_TIMEOUT_MS', 60000),
   },
   rulesTreeEnabled: String(process.env.RULES_TREE_ENABLED ?? 'true').trim().toLowerCase() !== 'false',
   // D-FB-54 shipments poller (bridge 1.9): Fishbowl's shipped component lots -> fb_shipment_lots -> kit lots.

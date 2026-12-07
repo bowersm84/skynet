@@ -523,4 +523,17 @@ export const q = {
   woFinishedLots: (woId) => `SELECT wi.id AS woItemId, ti.info AS lotNumber, ti.qty
     FROM woitem wi JOIN trackinginfo ti ON ti.recordId = wi.id AND ti.tableId = -355941248 AND ti.partTrackingId = 1
     WHERE wi.woId = ${Number(woId)} AND wi.typeId = 10 ORDER BY ti.id`,
+
+  // ── Bridge 1.14 (S17 D3a, D-ASM-65) ──────────────────────────────────────────────────────────────────────
+  // The inventory add (inventoryAdd.mjs). Columns and lengths as read on the 26.11 sandbox on 2026-12-07: an add's note
+  // lands in inventorylog.info (varchar 100), one row of typeId 64 (adj:inc) per add, recordId = its post row; a lot is
+  // trackingtext.info / trackinginfo.info (varchar 256). Tracking and the location reuse woPostPartTracking / woPostLocation.
+  invAddPart: (partNum) => `SELECT p.id, p.num, p.activeFlag, p.uomId, p.typeId FROM part p WHERE p.num = ${strLit(partNum)}`,
+  // The lot's on-hand tags in one location: the before and after of an add.
+  invAddLotTags: (partId, lot, locationId) => `SELECT tag.id AS tagId, tag.num AS tagNum, tag.qty, tag.locationId
+    FROM tag JOIN trackingtext tt ON tt.tagId = tag.id AND tt.partTrackingId = 1
+    WHERE tag.partId = ${Number(partId)} AND tag.locationId = ${Number(locationId)} AND tt.info = ${strLit(lot)} AND tag.qty > 0 ORDER BY tag.id`,
+  // The already-done check: an add of this part whose note carries the add's tag ([SkyNet add <add_id>]).
+  invAddLogged: (partId, tagText) => `SELECT il.id, il.changeQty, il.endLocationId, il.recordId, il.dateCreated
+    FROM inventorylog il WHERE il.partId = ${Number(partId)} AND il.typeId = 64 AND il.info LIKE ${strLit(`%${tagText}%`)} ORDER BY il.id`,
 }

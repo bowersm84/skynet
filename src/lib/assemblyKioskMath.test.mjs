@@ -54,6 +54,18 @@ test('lots: oldest received first, undated last', () => {
   assert.deepEqual(sortLots(lots).map((l) => l.lot), ['A', 'B', 'C'])
 })
 
+test('D-ASM-65: lots from this build\'s own work order come first, then oldest received first', () => {
+  const lots = [
+    { lot: 'OLD', received: '2026-09-01', this_order: false },
+    { lot: 'FLN-2', received: '2026-12-07', this_order: true },
+    { lot: 'NODATE', received: null },
+    { lot: 'FLN-1', received: '2026-12-06', this_order: true },
+    { lot: 'MID', received: '2026-10-02' },
+  ]
+  assert.deepEqual(sortLots(lots).map((l) => l.lot), ['FLN-1', 'FLN-2', 'OLD', 'MID', 'NODATE'])
+  assert.deepEqual(sortLots(null), [])
+})
+
 test('a tap takes the smaller of what is still needed and what the tile holds; a second tap puts it back', () => {
   const comp = { component_part_number: 'SPRING', qty_needed: 450 }
   let picks = {}

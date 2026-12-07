@@ -583,7 +583,11 @@ function StartScreen({ build, operator, run, onBack, onStarted }) {
                       >
                         <div className="flex items-center justify-between">
                           <span className="text-2xl font-mono font-bold text-white">{t.lot}</span>
-                          {i === 0 && <span className="text-sm px-2 py-0.5 rounded bg-sky-700 text-white">suggested</span>}
+                          <span className="flex items-center gap-1">
+                            {/* S17 D3a (D-ASM-65): the lot was added to Fishbowl from this build's own work order */}
+                            {t.this_order && <span className="text-sm px-2 py-0.5 rounded bg-green-700 text-white">this order</span>}
+                            {i === 0 && <span className="text-sm px-2 py-0.5 rounded bg-sky-700 text-white">suggested</span>}
+                          </span>
                         </div>
                         <div className="text-gray-300 text-lg mt-1">{Number(t.qty).toLocaleString()} on hand</div>
                         <div className="text-gray-500 text-base">{t.location || '—'}{formatDate(t.received) ? ` · rec'd ${formatDate(t.received)}` : ''}</div>

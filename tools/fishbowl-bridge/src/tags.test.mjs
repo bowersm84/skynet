@@ -2,7 +2,7 @@
 // Run: npm test (or node --test src/tags.test.mjs)
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mapTag, removedTags, syncTags, tagSweepDue } from './tags.mjs'
+import { mapTag, removedTags, syncTags, tagSweepDue, loadTagScope, withParts, CLEARANCE_SCOPE_DAYS } from './tags.mjs'
 import { q } from './queries.mjs'
 
 // SK4C5P's tag 139390 (lot 100252) as data-query returned it on 2026-11-04.
@@ -69,4 +69,43 @@ test('the tags query: delta by dateLastModified, sweep without it, lot from trac
   assert.doesNotMatch(q.tags([6765]), /dateLastModified >=/)
   assert.match(q.tags([6765]), /tt\.tagId = tag\.id AND tt\.partTrackingId = 1/)
   assert.match(q.tagScopeParts, /bi\.uomId <> 4/)
+})
+
+// ── Bridge 1.14 (S17 D3a, D-ASM-65): parts added at clearance join the scope ─────────────────────────────────
+const scopeFb = (bomParts, byNum) => ({
+  queries: [],
+  async query(sql) {
+    this.queries.push(sql)
+    if (sql === q.tagScopeParts) return bomParts.map((partId) => ({ partId }))
+    const m = sql.match(/WHERE p\.num IN \((.*)\)$/)
+    if (m) return [...m[1].matchAll(/'([^']*)'/g)].map((x) => x[1]).filter((n) => byNum[n]).map((n) => ({ partId: byNum[n], partNum: n }))
+    throw new Error(`unexpected query ${sql}`)
+  },
+})
+
+test('D-ASM-65: the scope takes the parts SkyNet added at clearance in the last 90 days, BOM part or not', async () => {
+  const fb = scopeFb([6765, 11803], { 'SKYTEST-STUD': 11803, 'SKYTEST-MACHINED': 12001 })
+  const asked = []
+  const sky = { clearanceAddPartNums: async (days) => { asked.push(days); return ['SKYTEST-STUD', 'SKYTEST-MACHINED', 'GONE-FROM-FISHBOWL'] } }
+  const scope = await loadTagScope(fb, { sky, log })
+  assert.deepEqual(scope.sort((a, b) => a - b), [6765, 11803, 12001])
+  assert.deepEqual(asked, [CLEARANCE_SCOPE_DAYS])
+  assert.equal(CLEARANCE_SCOPE_DAYS, 90)
+})
+
+test('D-ASM-65: a failed SkyNet read only warns — the BOM scope still loads; without sky the scope is as before', async () => {
+  const warned = []
+  const fb = scopeFb([6765], {})
+  const scope = await loadTagScope(fb, { sky: { clearanceAddPartNums: async () => { throw new Error('offline') } }, log: { ...log, warn: (m) => warned.push(m) } })
+  assert.deepEqual(scope, [6765])
+  assert.match(warned[0], /parts added at clearance could not be read \(offline\)/)
+  assert.deepEqual(await loadTagScope(scopeFb([6765], {})), [6765])
+  const none = scopeFb([6765], {})
+  assert.deepEqual(await loadTagScope(none, { sky: { clearanceAddPartNums: async () => [] }, log }), [6765])
+  assert.equal(none.queries.length, 1) // no part lookup when nothing was added
+})
+
+test('D-ASM-65: a part the bridge just added stock to joins the scope once', () => {
+  assert.deepEqual(withParts([6765, 11803], new Set([11803, 12001])), [6765, 11803, 12001])
+  assert.deepEqual(withParts(null, [12001, '12002', null]), [12001, 12002])
 })

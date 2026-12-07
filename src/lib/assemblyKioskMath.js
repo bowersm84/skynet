@@ -34,9 +34,13 @@ export function waveLabel(build) {
     : 'Wave 1 of 2 — insert nylon'
 }
 
-// Oldest received first; a tile with no date goes last.
+// S17 D3a (D-ASM-65): lots added from this build's own work order (this_order) first; then oldest received first; a
+// tile with no date goes last.
 export function sortLots(lots) {
   return [...(lots || [])].sort((a, b) => {
+    const oa = a.this_order === true ? 0 : 1
+    const ob = b.this_order === true ? 0 : 1
+    if (oa !== ob) return oa - ob
     const ra = a.received || '9999'
     const rb = b.received || '9999'
     if (ra !== rb) return ra < rb ? -1 : 1

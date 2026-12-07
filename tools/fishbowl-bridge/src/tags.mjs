@@ -53,8 +53,36 @@ export function tagSweepDue(lastSweepAt, nowMs = Date.now(), intervalMs = 360000
   return !Number.isFinite(last) || nowMs - last >= intervalMs
 }
 
-export async function loadTagScope(fb) {
-  return [...new Set((await fb.query(q.tagScopeParts)).map((r) => int(r.partId)).filter((v) => v !== null))]
+// Bridge 1.14 (S17 D3a, D-ASM-65): the scope also takes every part SkyNet added (or meant to add) to Fishbowl at
+// clearance in the last CLEARANCE_SCOPE_DAYS days (fb_clearance_adds, read through the bridge's SkyNet sign-in), so a
+// machined part on no active BOM still mirrors. A failed SkyNet read only logs: the BOM scope still loads.
+export const CLEARANCE_SCOPE_DAYS = 90
+export async function loadTagScope(fb, { sky = null, log = null } = {}) {
+  const ids = new Set((await fb.query(q.tagScopeParts)).map((r) => int(r.partId)).filter((v) => v !== null))
+  if (!sky) return [...ids]
+  let nums = []
+  try {
+    nums = await sky.clearanceAddPartNums(CLEARANCE_SCOPE_DAYS)
+  } catch (e) {
+    log?.warn(`tags: the parts added at clearance could not be read (${e.message}); the scope is the active-BOM parts only this hour`)
+    return [...ids]
+  }
+  const before = ids.size
+  for (const batch of chunk(nums, 300)) {
+    for (const r of await fb.query(q.partsByNum(batch))) {
+      const id = int(r.partId)
+      if (id !== null) ids.add(id)
+    }
+  }
+  if (nums.length) log?.info(`tags: scope ${ids.size} part(s) — ${nums.length} added at clearance in ${CLEARANCE_SCOPE_DAYS} days, ${ids.size - before} of them on no active BOM`)
+  return [...ids]
+}
+
+// Bridge 1.14 (D-ASM-65): the scope with parts added since it was loaded (a part the bridge just added stock to).
+export function withParts(scope, extra) {
+  const ids = new Set(scope || [])
+  for (const v of extra || []) { const id = int(v); if (id !== null) ids.add(id) }
+  return [...ids]
 }
 
 // since: a Fishbowl local datetime for the delta, or null for a sweep. Returns { sweep, rows, removed, upserted }.

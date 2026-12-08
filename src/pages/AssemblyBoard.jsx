@@ -1,11 +1,11 @@
-import { useState, useEffect, useMemo, useCallback } from 'react'
-import { RefreshCw, Loader2, X, Plus, Search } from 'lucide-react'
+import { Fragment, useState, useEffect, useMemo, useCallback } from 'react'
+import { RefreshCw, Loader2, X, Plus, Search, ChevronRight, ChevronDown } from 'lucide-react'
 import { supabase } from '../lib/supabase'
 import { hasRole } from '../lib/roles'
 import {
   listOpenRequests, listBoard, listAssemblers, lastBuildQty, tagLotsForPart,
   searchAssemblyParts, createBuild, assignBuild, cancelBuild, reworkLot, linkBuildMo, retryBuildMo, listSentBack,
-  listWaitingWorkOrders, createBuildForWo,
+  listProductionQueue, listPipeline, componentStock, createBuildForWo,
   BUILD_STATUS_LABELS, BUILD_KIND_LABELS, POST_STATUS_LABELS, PRIORITIES, ACTIVE_BUILD_STATUSES,
 } from '../lib/assembly'
 import { getSettings } from '../lib/appSettings'
@@ -18,6 +18,10 @@ import ClearanceAdds from '../components/assembly/ClearanceAdds'
 import { releasedMessage } from '../lib/assemblyReviewMath'
 import { workOrderLine } from '../lib/assemblyClearanceMath'
 import { operatorLabel } from '../lib/assemblyKioskMath'
+import {
+  QUEUE_SOURCES, STOCK_STATUS_LABELS, PIPELINE_FIRST, queueRows, orderedNote, queuePartNumbers, stockByPart, componentNeed,
+  canBuild, estText, componentEstimates, pipelineEstimates, scheduleText, clearedText, finishingNote,
+} from '../lib/assemblyQueueMath'
 
 // AssemblyBoard — S17 Batch B (D-ASM-04 / D-ASM-20 / D-ASM-31), revised in B2 (D-ASM-32). Jody's office board: Order
 // Queue lines dispositioned Assembly arrive as requests grouped by part; a build is created from them (or from
@@ -25,7 +29,9 @@ import { operatorLabel } from '../lib/assemblyKioskMath'
 // One column per assembler (v_assemblers) plus Unassigned, each with the assembler's avatar. The board only shows
 // avatars — each assembler picks their own on the kiosk (Batch C, D-ASM-32). Every write is an assembly_* RPC
 // (admin / assembly); the RPCs' messages are shown as they are. Labor rate and overhead moved to Armory → Costing
-// rules (D-ASM-34).
+// rules (D-ASM-34). S17 D4b (D-ASM-68): the Requests section is the Assembly queue — Order Queue requests and
+// production work orders whose components are cleared, coloured by source, each opening to its component stock —
+// and "Coming from production" at the bottom lists work orders with components still in production.
 const SKYBOLT_RED = '#B8222E'
 
 const PRIORITY_STYLE = {
@@ -77,8 +83,15 @@ export default function AssemblyBoard({ profile }) {
   const [postCount, setPostCount] = useState(null)   // S17 D1: cards still waiting for Ashley
   const [linkFor, setLinkFor] = useState(null)       // S17 D1: a build → Link MO dialog
   const [createError, setCreateError] = useState(null) // D-ASM-56: the server's sentence, shown in the New build dialog
-  const [waiting, setWaiting] = useState([])         // S17 D3a (D-ASM-65): work orders waiting for a build
-  const [waitError, setWaitError] = useState(null)   // { woaId, message }: why Create build failed, on that row
+  // S17 D4b (D-ASM-68): the queue's production rows, component stock by part, coming from production. Each is read in
+  // its own try, so the board still loads when one fails; that section is then empty and shows why.
+  const [production, setProduction] = useState([])
+  const [prodError, setProdError] = useState(null)
+  const [stock, setStock] = useState(null)           // { [part]: components } once read
+  const [stockError, setStockError] = useState(null)
+  const [pipeline, setPipeline] = useState([])
+  const [pipeError, setPipeError] = useState(null)
+  const [rowError, setRowError] = useState(null)     // { key, message }: why Create build failed, on that queue row
 
   const load = useCallback(async () => {
     try {
@@ -90,8 +103,22 @@ export default function AssemblyBoard({ profile }) {
       let sentBack = {}
       try { sentBack = await listSentBack(open) } catch (e) { console.warn('send-back read failed:', e?.message || e) }
       setBuilds(bd.map((b) => (sentBack[b.id] ? { ...b, ...sentBack[b.id] } : b)))
-      // D-ASM-65: work orders whose build could not be created by itself. Its own try, like the send-back read.
-      try { setWaiting(await listWaitingWorkOrders()) } catch (e) { console.warn('waiting work orders read failed:', e?.message || e) }
+      // D-ASM-68: production work orders in the queue and coming from production, then one stock read for every part in
+      // the queue. Each in its own try, like the send-back read.
+      const why = (e) => e?.message || String(e)
+      const [pq, pl] = await Promise.allSettled([listProductionQueue(), listPipeline()])
+      const prod = pq.status === 'fulfilled' ? pq.value : []
+      setProduction(prod)
+      setProdError(pq.status === 'rejected' ? why(pq.reason) : null)
+      setPipeline(pl.status === 'fulfilled' ? pl.value : [])
+      setPipeError(pl.status === 'rejected' ? why(pl.reason) : null)
+      try {
+        setStock(stockByPart(await componentStock(queuePartNumbers(queueRows(rq, prod)))))
+        setStockError(null)
+      } catch (e) {
+        setStock(null)
+        setStockError(why(e))
+      }
       setAssemblers(as)
       setSettings(st)
       const ids = [...new Set(rq.map((r) => r.part_id).filter(Boolean))]
@@ -129,16 +156,17 @@ export default function AssemblyBoard({ profile }) {
     }
   }
 
-  // D-ASM-65: create a waiting work order's build. The server's sentence on failure is shown on that row.
-  const createForWo = async (w) => {
+  // D-ASM-68: create a production work order's build from its queue row. The server's sentence on failure is shown on
+  // that row.
+  const createForWo = async (q) => {
     setBusy(true)
-    setWaitError(null)
+    setRowError(null)
     try {
-      await createBuildForWo(w.work_order_assembly_id)
-      setStatus({ type: 'success', message: `Build created for ${w.wo_number}.` })
+      const made = await createBuildForWo(q.row.work_order_assembly_id)
+      setStatus({ type: 'success', message: `Build ${made.build_number ? `${made.build_number} ` : ''}created for ${q.row.wo_number}.` })
       await load()
     } catch (e) {
-      setWaitError({ woaId: w.work_order_assembly_id, message: e?.message || String(e) })
+      setRowError({ key: q.key, message: e?.message || String(e) })
     } finally {
       setBusy(false)
     }
@@ -178,6 +206,7 @@ export default function AssemblyBoard({ profile }) {
     ]
   }, [floor, assemblers])
   const awaitingRelease = builds.filter((b) => b.status === 'complete')
+  const queue = useMemo(() => queueRows(requests, production), [requests, production])
 
   if (!canAct) {
     return <div className="max-w-3xl mx-auto p-6 text-gray-400">The Assembly Board is for the assembly team and admins.</div>
@@ -188,7 +217,7 @@ export default function AssemblyBoard({ profile }) {
       <div className="flex justify-between items-center">
         <div>
           <h2 className="text-2xl font-bold text-white">Assembly Board</h2>
-          <p className="text-gray-500 text-sm mt-1">Requests from the Order Queue, builds by assembler, release — the kiosk runs the builds (S17)</p>
+          <p className="text-gray-500 text-sm mt-1">The assembly queue, builds by assembler, release — the kiosk runs the builds (S17)</p>
         </div>
         <div className="flex items-center gap-2">
           <button onClick={() => setScratchOpen(true)} className={btnPrimary}><Plus size={12} /> Build from scratch</button>
@@ -206,79 +235,15 @@ export default function AssemblyBoard({ profile }) {
         </div>
       )}
 
-      {loading && builds.length === 0 && requests.length === 0 ? (
+      {loading && builds.length === 0 && queue.length === 0 ? (
         <div className="text-center py-16 bg-gray-900 rounded-lg border border-gray-800 text-gray-400 flex items-center justify-center gap-2">
           <Loader2 size={16} className="animate-spin" /> Loading the board...
         </div>
       ) : (
         <>
-          {/* 1. Requests */}
-          <section className="bg-gray-900 rounded-lg border border-gray-800">
-            <div className="px-4 py-3 border-b border-gray-800 flex items-center gap-2">
-              <h3 className="text-white font-semibold">Requests</h3>
-              <span className="text-xs text-gray-500">Order Queue lines dispositioned Assembly, by part</span>
-            </div>
-            {requests.length === 0 ? (
-              <div className="px-4 py-6 text-sm text-gray-500">No open requests.</div>
-            ) : (
-              <table className="w-full text-sm">
-                <thead className="bg-gray-800/60 text-gray-400 text-xs uppercase">
-                  <tr>
-                    <th className="px-3 py-2 text-left">Part</th>
-                    <th className="px-3 py-2 text-left hidden lg:table-cell">Description</th>
-                    <th className="px-3 py-2 text-right">Qty</th>
-                    <th className="px-3 py-2 text-right">Requests</th>
-                    <th className="px-3 py-2 text-left">Earliest due</th>
-                    <th className="px-3 py-2 text-left">SO lines</th>
-                    <th className="px-3 py-2" />
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-gray-800">
-                  {requests.map((r) => (
-                    <tr key={r.part_number}>
-                      <td className="px-3 py-2 font-mono text-gray-200">{r.part_number}</td>
-                      <td className="px-3 py-2 text-gray-500 text-xs hidden lg:table-cell max-w-[320px] truncate" title={partInfo[r.part_id] || ''}>{partInfo[r.part_id] || ''}</td>
-                      <td className="px-3 py-2 text-right font-mono">{fmtQty(r.qty_total)}</td>
-                      <td className="px-3 py-2 text-right font-mono text-gray-400">{r.request_count}</td>
-                      <td className="px-3 py-2 font-mono text-xs">{formatDateShort(r.earliest_due)}</td>
-                      <td className="px-3 py-2 font-mono text-xs text-gray-400">{r.lines}</td>
-                      <td className="px-3 py-2 text-right">
-                        <button disabled={busy} onClick={() => setCreateFor(r)} className={btnPrimary}>Create build</button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
-          </section>
-
-          {/* S17 D3a (D-ASM-65): work orders whose components are all cleared but whose build could not be made by itself */}
-          {waiting.length > 0 && (
-            <section className="bg-gray-900 rounded-lg border border-amber-900/60">
-              <div className="px-4 py-3 border-b border-gray-800 flex items-center gap-2">
-                <h3 className="text-white font-semibold">Work orders waiting for a build</h3>
-                <span className="text-xs text-gray-600">{waiting.length}</span>
-                <span className="text-xs text-gray-500 ml-auto">Every component is cleared; the build could not be created by itself</span>
-              </div>
-              <div className="divide-y divide-gray-800">
-                {waiting.map((w) => (
-                  <div key={w.work_order_assembly_id} className="px-4 py-2 text-sm space-y-1">
-                    <div className="flex items-center gap-3 flex-wrap">
-                      <span className="font-mono text-white">{w.wo_number}</span>
-                      {w.customer && <span className="text-gray-300">{w.customer}</span>}
-                      <span className="font-mono text-xs text-gray-400">{w.due_date ? `due ${formatDateShort(w.due_date)}` : 'no due date'}</span>
-                      <span className="font-mono text-gray-200">{w.part_number || '—'} <span className="text-gray-500">× {fmtQty(w.quantity)}</span></span>
-                      <button disabled={busy} onClick={() => createForWo(w)} className={`${btnPrimary} ml-auto`}>
-                        {busy && <Loader2 size={12} className="animate-spin" />} Create build
-                      </button>
-                    </div>
-                    <div className="text-xs text-amber-300">{w.build_block_reason}</div>
-                    {waitError?.woaId === w.work_order_assembly_id && <CreateError message={waitError.message} />}
-                  </div>
-                ))}
-              </div>
-            </section>
-          )}
+          {/* 1. Assembly queue (S17 D4b, D-ASM-68): Order Queue requests and production work orders, by due date */}
+          <AssemblyQueue rows={queue} partInfo={partInfo} stock={stock} stockError={stockError} prodError={prodError}
+            busy={busy} rowError={rowError} onCreateOrder={(r) => setCreateFor(r)} onCreateWo={createForWo} />
 
           {/* 2. Builds by assembler */}
           <section>
@@ -336,6 +301,9 @@ export default function AssemblyBoard({ profile }) {
 
           {/* S17 D3a (D-ASM-65): machined lots added to Fishbowl when Roger clears them */}
           <ClearanceAdds profile={profile} enabled={settings.fb_clearance_add_enabled} />
+
+          {/* 5. Coming from production (S17 D4b, D-ASM-68): work orders with components still in production */}
+          <ComingFromProduction rows={pipeline} error={pipeError} finishingHours={settings.assembly_pipeline_finishing_hours} />
         </>
       )}
 
@@ -465,6 +433,265 @@ function ShortList({ title, rows, empty, note, render }) {
           ))}
         </div>
       )}
+    </div>
+  )
+}
+
+// ── Assembly queue (S17 D4b, D-ASM-68) ─────────────────────────────────────
+const SOURCE_CHIP = {
+  order: 'bg-sky-950/60 text-sky-300 border-sky-800',
+  production: 'bg-violet-950/60 text-violet-300 border-violet-800',
+}
+const STOCK_CHIP = {
+  short: 'bg-red-900/40 text-red-300 border-red-800',
+  low: 'bg-amber-900/40 text-amber-200 border-amber-700',
+  ok: 'bg-green-900/40 text-green-300 border-green-800',
+}
+const bar = (kind) => ({ boxShadow: `inset 4px 0 0 ${QUEUE_SOURCES[kind].color}` })
+
+// One table, two kinds of row: Order Queue requests (sky blue — Ashley picked the line to the Assembly location, the
+// components are on hand) and production work orders (violet — components machined and cleared). Each row opens to
+// the stock of its components (one assembly_component_stock read per load, for every part in the queue).
+function AssemblyQueue({ rows, partInfo, stock, stockError, prodError, busy, rowError, onCreateOrder, onCreateWo }) {
+  const [open, setOpen] = useState(() => new Set())
+  const toggle = (key) => setOpen((s) => {
+    const n = new Set(s)
+    if (n.has(key)) n.delete(key)
+    else n.add(key)
+    return n
+  })
+  return (
+    <section className="bg-gray-900 rounded-lg border border-gray-800">
+      <div className="px-4 py-3 border-b border-gray-800 flex items-center gap-2 flex-wrap">
+        <h3 className="text-white font-semibold">Assembly queue</h3>
+        <span className="text-xs text-gray-600">{rows.length}</span>
+        <span className="text-xs text-gray-500">What is ready to build — from Ashley's Assembly picks and from production</span>
+      </div>
+      <div className="px-4 py-2 border-b border-gray-800 flex items-center gap-x-5 gap-y-1 flex-wrap text-xs text-gray-400">
+        {Object.entries(QUEUE_SOURCES).map(([kind, s]) => (
+          <span key={kind} className="inline-flex items-center gap-1.5">
+            <span className="inline-block w-3 h-3 rounded-sm" style={{ backgroundColor: s.color }} />{s.legend}
+          </span>
+        ))}
+      </div>
+      {prodError && <div className="px-4 py-2 border-b border-gray-800 text-xs text-amber-300">Could not read the work orders from production: {prodError}</div>}
+      {stockError && <div className="px-4 py-2 border-b border-gray-800 text-xs text-amber-300">Could not read component stock: {stockError}</div>}
+      {rows.length === 0 ? (
+        <div className="px-4 py-6 text-sm text-gray-500">Nothing in the queue.</div>
+      ) : (
+        <table className="w-full text-sm">
+          <thead className="bg-gray-800/60 text-gray-400 text-xs uppercase">
+            <tr>
+              <th className="px-3 py-2 text-left">Stock</th>
+              <th className="px-3 py-2 text-left">Source</th>
+              <th className="px-3 py-2 text-left">Part</th>
+              <th className="px-3 py-2 text-left hidden lg:table-cell">Description</th>
+              <th className="px-3 py-2 text-right">Qty</th>
+              <th className="px-3 py-2 text-left">Requests / WO</th>
+              <th className="px-3 py-2 text-left">Due</th>
+              <th className="px-3 py-2 text-left">SO lines / Customer</th>
+              <th className="px-3 py-2" />
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-gray-800">
+            {rows.map((q) => (
+              <QueueRow key={q.key} q={q} description={q.kind === 'order' ? partInfo[q.row.part_id] : q.row.part_description}
+                components={stock ? stock[q.part_number] || [] : null} stockError={stockError} open={open.has(q.key)}
+                onToggle={() => toggle(q.key)} busy={busy} error={rowError?.key === q.key ? rowError.message : null}
+                onCreate={() => (q.kind === 'order' ? onCreateOrder(q.row) : onCreateWo(q))} />
+            ))}
+          </tbody>
+        </table>
+      )}
+    </section>
+  )
+}
+
+const QUEUE_COLS = 9
+
+function QueueRow({ q, description, components, stockError, open, onToggle, busy, error, onCreate }) {
+  const r = q.row
+  const wo = q.kind === 'production'
+  const blocked = wo && r.blocked_reason
+  const can = components ? canBuild(components) : null
+  const ordered = wo ? orderedNote(r) : null
+  return (
+    <Fragment>
+      <tr>
+        <td className="pr-2 py-2 whitespace-nowrap" style={bar(q.kind)}>
+          <button onClick={onToggle} title="Component stock" className="pl-3 inline-flex items-center gap-1 text-xs text-gray-400 hover:text-white">
+            {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+            {components === null ? <span className="text-gray-600">{stockError ? 'stock ?' : '…'}</span>
+              : can === null ? <span className="text-gray-500">No BOM</span>
+                : <span className={can < q.qty ? 'text-red-300' : 'text-gray-300'}>Can build {can.toLocaleString()}</span>}
+          </button>
+        </td>
+        <td className="px-3 py-2"><Chip className={SOURCE_CHIP[q.kind]}>{QUEUE_SOURCES[q.kind].label}</Chip></td>
+        <td className="px-3 py-2 font-mono text-gray-200">{q.part_number || '—'}</td>
+        <td className="px-3 py-2 text-gray-500 text-xs hidden lg:table-cell max-w-[320px] truncate" title={description || ''}>{description || ''}</td>
+        <td className="px-3 py-2 text-right font-mono whitespace-nowrap">
+          {fmtQty(wo ? q.qty : r.qty_total)}
+          {ordered && <div className="text-xs text-gray-500 font-sans">{ordered}</div>}
+        </td>
+        <td className="px-3 py-2 font-mono text-xs text-gray-400">{wo ? <span className="text-gray-200">{r.wo_number}</span> : r.request_count}</td>
+        <td className="px-3 py-2 font-mono text-xs">{formatDateShort(q.due)}</td>
+        <td className="px-3 py-2 text-xs text-gray-400">{wo ? r.customer || '—' : <span className="font-mono">{r.lines}</span>}</td>
+        <td className="px-3 py-2 text-right">
+          <button disabled={busy || !!blocked} title={blocked || ''} onClick={onCreate} className={btnPrimary}>Create build</button>
+        </td>
+      </tr>
+      {(blocked || (wo && r.note) || error) && (
+        <tr>
+          <td colSpan={QUEUE_COLS} className="px-3 pb-2 pt-0 space-y-1" style={bar(q.kind)}>
+            {blocked && <div className="pl-3 text-xs text-amber-300">{r.blocked_reason}</div>}
+            {wo && r.note && <div className="pl-3 text-xs text-gray-500">{r.note}</div>}
+            {error && <div className="pl-3"><CreateError message={error} /></div>}
+          </td>
+        </tr>
+      )}
+      {open && (
+        <tr>
+          <td colSpan={QUEUE_COLS} className="px-3 pb-3 pt-1 bg-gray-950/40" style={bar(q.kind)}>
+            <div className="pl-3">
+              <StockTable components={components} qty={q.qty} error={stockError} />
+            </div>
+          </td>
+        </tr>
+      )}
+    </Fragment>
+  )
+}
+
+// The stock of every component of one queue row: needed = per assembly × the row's quantity; Short / Low / OK.
+function StockTable({ components, qty, error }) {
+  if (components === null) {
+    return <div className="text-xs text-gray-500 py-1">{error ? 'Component stock could not be read — see above.' : 'Reading component stock…'}</div>
+  }
+  if (components.length === 0) return <div className="text-xs text-gray-500 py-1">No Fishbowl BOM for this part</div>
+  const num = 'px-2 py-1 text-right font-mono'
+  return (
+    <table className="w-full text-xs">
+      <thead className="text-gray-500">
+        <tr>
+          <th className="px-2 py-1 text-left font-normal">Component</th>
+          <th className="px-2 py-1 text-left font-normal hidden lg:table-cell">Description</th>
+          <th className="px-2 py-1 text-right font-normal">Per assembly</th>
+          <th className="px-2 py-1 text-right font-normal">Needed</th>
+          <th className="px-2 py-1 text-right font-normal">On hand</th>
+          <th className="px-2 py-1 text-right font-normal">Committed</th>
+          <th className="px-2 py-1 text-right font-normal">Available</th>
+          <th className="px-2 py-1 text-right font-normal">In production</th>
+          <th className="px-2 py-1 text-right font-normal">Reorder min</th>
+          <th className="px-2 py-1 text-left font-normal" />
+        </tr>
+      </thead>
+      <tbody className="divide-y divide-gray-800/60 text-gray-300">
+        {components.map((c) => {
+          const { needed, status } = componentNeed(c, qty)
+          return (
+            <tr key={`${c.sort_id}|${c.component_part_number}`}>
+              <td className="px-2 py-1 font-mono text-gray-200">{c.component_part_number}</td>
+              <td className="px-2 py-1 text-gray-500 hidden lg:table-cell max-w-[280px] truncate" title={c.component_description || ''}>{c.component_description || ''}</td>
+              <td className={num}>{fmtQty(c.qty_per)}</td>
+              <td className={`${num} text-white`}>{fmtQty(needed)}</td>
+              <td className={num}>{fmtQty(c.on_hand)}</td>
+              <td className={num}>{fmtQty(c.committed)}</td>
+              <td className={`${num} text-white`}>{fmtQty(c.available)}</td>
+              <td className={num}>{fmtQty(c.in_production)}</td>
+              <td className={num}>{fmtQty(c.reorder_min)}</td>
+              <td className="px-2 py-1"><Chip className={STOCK_CHIP[status]}>{STOCK_STATUS_LABELS[status]}</Chip></td>
+            </tr>
+          )
+        })}
+      </tbody>
+    </table>
+  )
+}
+
+// ── Coming from production (S17 D4b, D-ASM-68) ─────────────────────────────
+// One card per open work order with a component still in production, soonest first as the function returns them.
+function ComingFromProduction({ rows, error, finishingHours }) {
+  const [showAll, setShowAll] = useState(false)
+  const [open, setOpen] = useState(() => new Set())
+  const toggle = (id) => setOpen((s) => {
+    const n = new Set(s)
+    if (n.has(id)) n.delete(id)
+    else n.add(id)
+    return n
+  })
+  const shown = showAll ? rows : rows.slice(0, PIPELINE_FIRST)
+  return (
+    <section className="bg-gray-900 rounded-lg border border-gray-800">
+      <div className="px-4 py-3 border-b border-gray-800 space-y-0.5">
+        <div className="flex items-center gap-2 flex-wrap">
+          <h3 className="text-white font-semibold">Coming from production</h3>
+          <span className="text-xs text-gray-600">{rows.length}</span>
+          <span className="text-xs text-gray-500">Work orders with components still in production</span>
+        </div>
+        <div className="text-xs text-gray-500">{finishingNote(finishingHours)}</div>
+      </div>
+      {error && <div className="px-4 py-2 border-b border-gray-800 text-xs text-amber-300">Could not read the work orders in production: {error}</div>}
+      {rows.length === 0 ? (
+        <div className="px-4 py-6 text-sm text-gray-500">No work orders with components in production.</div>
+      ) : (
+        <div className="p-2 space-y-2">
+          {shown.map((r) => (
+            <PipelineCard key={r.work_order_assembly_id} row={r} open={open.has(r.work_order_assembly_id)}
+              onToggle={() => toggle(r.work_order_assembly_id)} />
+          ))}
+          {rows.length > PIPELINE_FIRST && (
+            <button onClick={() => setShowAll((v) => !v)} className="px-2 py-1 text-xs text-gray-400 hover:text-white">
+              {showAll ? `Show the first ${PIPELINE_FIRST}` : `Show all (${rows.length})`}
+            </button>
+          )}
+        </div>
+      )}
+    </section>
+  )
+}
+
+const estLabel = (label, v) => (v ? `${label} ~ ${estText(v)}` : `${label}: ${estText(v)}`)
+
+function PipelineCard({ row: r, open, onToggle }) {
+  const est = pipelineEstimates(r)
+  const comps = Array.isArray(r.components) ? r.components : []
+  return (
+    <div className="rounded border border-gray-800 bg-gray-800/30 text-sm">
+      <button onClick={onToggle} className="w-full text-left px-3 py-2 flex items-center gap-3 flex-wrap hover:bg-gray-800/60">
+        {open ? <ChevronDown size={14} className="text-gray-400" /> : <ChevronRight size={14} className="text-gray-400" />}
+        <span className="font-mono text-white">{r.wo_number}</span>
+        <span className="font-mono text-gray-200">{r.part_number || '—'} <span className="text-gray-500">× {fmtQty(r.quantity)}</span></span>
+        {r.customer && <span className="text-gray-300">{r.customer}</span>}
+        <span className="font-mono text-xs text-gray-400">{r.due_date ? `due ${formatDateShort(r.due_date)}` : 'no due date'}</span>
+        <span className="text-xs text-gray-400">{clearedText(r)}</span>
+        {r.behind_schedule && <Chip className="bg-red-900/40 text-red-300 border-red-800">Behind schedule</Chip>}
+        {r.nested && <Chip className="bg-gray-800 text-gray-400 border-gray-700">Nested</Chip>}
+        <span className="ml-auto text-xs text-gray-300">{estLabel('Assembly could start', est.start)} · {estLabel('All components', est.ready)}</span>
+      </button>
+      {open && (
+        <div className="border-t border-gray-800 divide-y divide-gray-800/60">
+          {comps.map((c) => <PipelineComponent key={c.job_number} c={c} />)}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function PipelineComponent({ c }) {
+  const cleared = c.stage === 'cleared'
+  const e = componentEstimates(c)
+  const sched = scheduleText(c)
+  return (
+    <div className="pl-9 pr-3 py-1.5 flex items-center gap-3 flex-wrap text-xs">
+      <span className="font-mono text-gray-200">{c.component || '—'}</span>
+      <span className="text-gray-500">× {fmtQty(c.quantity)}</span>
+      <span className={cleared ? 'text-green-300' : 'text-gray-300'}>{c.stage_label}</span>
+      {sched && <span className="text-gray-500">schedule {sched}</span>}
+      {!cleared && <span className="text-gray-400">first parts ~ {estText(e.first)} · all ~ {estText(e.ready)}</span>}
+      {c.outsourcing_ahead && <span className="text-amber-300">then outsourcing — not in the estimate</span>}
+      {cleared && c.cleared_qty !== null && c.cleared_qty !== undefined && <span className="text-green-300">{fmtQty(c.cleared_qty)} cleared</span>}
+      {c.behind_schedule && <span className="text-red-300">behind schedule</span>}
+      <span className="ml-auto font-mono text-gray-600">{c.job_number}</span>
     </div>
   )
 }
@@ -662,7 +889,7 @@ function CancelDialog({ build, busy, onClose, onCancel }) {
   const [reason, setReason] = useState('')
   return (
     <Modal title={`Cancel ${build.build_number} — ${build.part_number}`} onClose={onClose}>
-      <p className="text-xs text-gray-400">Its requests go back to the Requests list.</p>
+      <p className="text-xs text-gray-400">Its requests or its work order go back to the Assembly queue.</p>
       <label className="block text-xs text-gray-400">Reason (required)
         <textarea autoFocus value={reason} onChange={(e) => setReason(e.target.value)} rows={2} className={`${field} mt-1`} />
       </label>

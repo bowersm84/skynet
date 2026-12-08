@@ -82,6 +82,26 @@ export async function listOpenRequests() {
   return data || []
 }
 
+// ── The assembly queue and coming from production (S17 D4b, D-ASM-68) ──────
+// Work orders whose machined components are all cleared and that have no build yet, with the quantity the cleared
+// components can make (build_quantity), why a build cannot be made (blocked_reason) and a cancelled build's note.
+export const listProductionQueue = async () => (await rpc('assembly_queue_production')) || []
+// Open work orders with a component still in production: each component's stage, schedule and estimates.
+export const listPipeline = async () => (await rpc('assembly_production_pipeline')) || []
+// Fishbowl BOM components of these assemblies with on hand, committed, available, in production and reorder minimum.
+export async function componentStock(partNumbers) {
+  const parts = [...new Set((partNumbers || []).filter(Boolean))]
+  if (!parts.length) return []
+  return (await rpc('assembly_component_stock', { p_part_numbers: parts })) || []
+}
+// Create a production work order's build (admin / assembly; raises the reason when it cannot).
+// → { id, build_number }; build_number is null if the read-back fails (the build is made either way).
+export async function createBuildForWo(woaId) {
+  const id = await rpc('assembly_build_create_for_wo', { p_woa_id: woaId })
+  const { data } = await supabase.from('assembly_builds').select('build_number').eq('id', id).maybeSingle()
+  return { id, build_number: data?.build_number || null }
+}
+
 // Every build still on the floor, plus released builds still waiting on Fishbowl (ready to post / mismatch) or
 // released in the last releasedDays days, so a just-released card does not vanish from Jody's board.
 export async function listBoard({ releasedDays = 7 } = {}) {
@@ -222,14 +242,7 @@ export const retryBuildMo = (buildId) => rpc('assembly_build_mo_retry', { p_buil
 // S17 D2a (D-ASM-61): ask the bridge to post the build again after a failed automatic post.
 export const retryBuildPost = (buildId) => rpc('assembly_build_post_retry', { p_build_id: buildId })
 // ── Machined orders (S17 D3a, D-ASM-65) ─────────────────────────────────────
-// Work orders whose last component is cleared but whose assembly build could not be created by itself, with the reason.
-export async function listWaitingWorkOrders() {
-  const { data, error } = await supabase.from('v_assembly_wo_waiting').select('*').order('due_date', { ascending: true, nullsFirst: false })
-  if (error) throw error
-  return data || []
-}
-// Create a waiting work order's build now (admin / assembly). → the new build's id; raises the reason when it cannot.
-export const createBuildForWo = (woaId) => rpc('assembly_build_create_for_wo', { p_woa_id: woaId })
+// Since D4b (D-ASM-68) a work order's build is created from the assembly queue: createBuildForWo, above.
 
 // Machined lots to Fishbowl: every add needing attention (held / failed) or still with the bridge (queued), plus the
 // last `days` days of the rest, newest first.

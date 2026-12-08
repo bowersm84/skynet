@@ -109,18 +109,27 @@ export function isPicked(picks, part, tile) {
   return (picks[part] || []).some((p) => tileKey(p) === tileKey(tile))
 }
 
-// Tapping a tile picks it with the smaller of what the component still needs and what the tile holds;
-// tapping a picked tile puts it back. A tile tapped when the component is already covered is ignored.
+// Tapping a tile picks it with the smaller of what the component still needs and what the tile holds, so several
+// lots can cover one component; tapping a picked tile puts it back. D-ASM-68: a tile tapped when the component is
+// already covered moves the pick to it — the component's picks are replaced by that lot alone (the smaller of what
+// is needed and what it holds; if it holds less, the component is short again and the coverage shows it).
 // picks: { [part]: [{ tag_id, lot, qty }] } — returns a new object.
 export function togglePick(picks, part, tile, qtyNeeded) {
   const current = picks[part] || []
   if (isPicked(picks, part, tile)) {
     return { ...picks, [part]: current.filter((p) => tileKey(p) !== tileKey(tile)) }
   }
-  const remaining = Number(qtyNeeded || 0) - pickedQty(picks, part)
-  const take = Math.min(remaining, Number(tile.qty || 0))
+  const needed = Number(qtyNeeded || 0)
+  const holds = Number(tile.qty || 0)
+  const remaining = needed - pickedQty(picks, part)
+  const pick = (qty) => ({ tag_id: tile.tag_id ?? null, lot: tile.lot, qty })
+  if (remaining <= 0) {
+    const take = Math.min(needed, holds)
+    return take > 0 ? { ...picks, [part]: [pick(take)] } : picks
+  }
+  const take = Math.min(remaining, holds)
   if (!(take > 0)) return picks
-  return { ...picks, [part]: [...current, { tag_id: tile.tag_id ?? null, lot: tile.lot, qty: take }] }
+  return { ...picks, [part]: [...current, pick(take)] }
 }
 
 // { picked, needed, short } for one component.

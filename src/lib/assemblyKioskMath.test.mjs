@@ -124,12 +124,36 @@ test('a tap takes the smaller of what is still needed and what the tile holds; a
   picks = togglePick(picks, 'SPRING', { tag_id: 2, lot: 'L2', qty: 500 }, 450)
   assert.deepEqual(picks.SPRING.map((p) => p.qty), [349, 101])
   assert.equal(coverage(picks, comp).short, 0)
-  // covered: a third tile is ignored
-  const same = togglePick(picks, 'SPRING', { tag_id: 3, lot: 'L3', qty: 50 }, 450)
-  assert.equal(same, picks)
   // untap the first: it goes back, the second keeps its 101
   picks = togglePick(picks, 'SPRING', { tag_id: 1, lot: 'L1', qty: 349 }, 450)
   assert.deepEqual(picks.SPRING, [{ tag_id: 2, lot: 'L2', qty: 101 }])
+})
+
+test('lot taps (D-ASM-68): another lot on a covered component moves the pick; untap; short adds', () => {
+  const comp = { component_part_number: 'SPRING', qty_needed: 450 }
+  const other = { BODY: [{ tag_id: 9, lot: 'B5', qty: 450 }] }
+  // covered by one lot; tapping another replaces it (the other component is left alone)
+  let picks = togglePick(other, 'SPRING', { tag_id: 1, lot: 'L1', qty: 500 }, 450)
+  assert.deepEqual(picks.SPRING, [{ tag_id: 1, lot: 'L1', qty: 450 }])
+  picks = togglePick(picks, 'SPRING', { tag_id: 2, lot: 'L2', qty: 600 }, 450)
+  assert.deepEqual(picks.SPRING, [{ tag_id: 2, lot: 'L2', qty: 450 }])
+  assert.deepEqual(picks.BODY, other.BODY)
+  assert.equal(coverage(picks, comp).short, 0)
+  // tapping the picked lot again un-picks it
+  picks = togglePick(picks, 'SPRING', { tag_id: 2, lot: 'L2', qty: 600 }, 450)
+  assert.deepEqual(picks.SPRING, [])
+  assert.deepEqual(coverage(picks, comp), { picked: 0, needed: 450, short: 450 })
+  // short: a tap adds, and a second lot adds the rest
+  picks = togglePick(picks, 'SPRING', { tag_id: 3, lot: 'L3', qty: 300 }, 450)
+  picks = togglePick(picks, 'SPRING', { tag_id: 4, lot: 'L4', qty: 300 }, 450)
+  assert.deepEqual(picks.SPRING.map((p) => [p.lot, p.qty]), [['L3', 300], ['L4', 150]])
+  // covered by two lots; a lot too small replaces both and the component is short again
+  picks = togglePick(picks, 'SPRING', { tag_id: 5, lot: 'L5', qty: 50 }, 450)
+  assert.deepEqual(picks.SPRING, [{ tag_id: 5, lot: 'L5', qty: 50 }])
+  assert.deepEqual(coverage(picks, comp), { picked: 50, needed: 450, short: 400 })
+  // a lot with nothing on it changes nothing
+  const same = togglePick(picks, 'SPRING', { tag_id: 6, lot: 'L6', qty: 0 }, 450)
+  assert.equal(same, picks)
 })
 
 test('start payload: one entry per part and lot, tags of the same lot summed', () => {

@@ -9,6 +9,7 @@ import CreateWorkOrderModal from '../components/CreateWorkOrderModal'
 import CreateMaintenanceModal from '../components/CreateMaintenanceModal'
 import ComplianceReview from '../components/ComplianceReview'
 import Assembly from '../components/Assembly'
+import AssemblyBoard from './AssemblyBoard'
 import TCOReview from '../components/TCOReview'
 import OutsourcedJobs from '../components/OutsourcedJobs'
 import EditWorkOrderModal from '../components/EditWorkOrderModal'
@@ -31,6 +32,9 @@ import { isReadOnlyRole, hasRole } from '../lib/roles'
 import FulfillmentAdjustModal from '../components/FulfillmentAdjustModal'
 import { getEffectiveQty } from '../lib/effectiveQty'
 import { countOpenIssues } from '../lib/paperworkIssues'
+
+// D-ASM-72: the stats bar's large-screen column count for the number of cards shown (whole class names, for Tailwind).
+const STAT_COLS = { 4: 'lg:grid-cols-4', 5: 'lg:grid-cols-5', 6: 'lg:grid-cols-6' }
 
 export default function Mainframe({ user, profile, canCreateWorkOrders = false, navPayload = null, onNavPayloadConsumed = null }) {
   const canWrite = !isReadOnlyRole(profile?.role)
@@ -72,20 +76,13 @@ export default function Mainframe({ user, profile, canCreateWorkOrders = false, 
   // D-PAPERWORK-01: open paperwork issues awaiting compliance acknowledgement.
   const [paperworkIssueCount, setPaperworkIssueCount] = useState(0)
   const [outsourcedCount, setOutsourcedCount] = useState(0)
+  const [assemblyBuildsRunning, setAssemblyBuildsRunning] = useState(0) // D-ASM-72: the Assembly card's number
   
   // Auto-refresh state
   const [autoRefresh, setAutoRefresh] = useState(true) // Enabled by default
   const [lastUpdated, setLastUpdated] = useState(null)
   const [isRefreshing, setIsRefreshing] = useState(false)
   const refreshIntervalRef = useRef(null)
-  
-  // Edit job modal state
-  const [editingJob, setEditingJob] = useState(null)
-  const [editForm, setEditForm] = useState({ quantity: '', priority: '' })
-  const [editSaving, setEditSaving] = useState(false)
-  const [showEditWarning, setShowEditWarning] = useState(true)
-  const [showCancelConfirm, setShowCancelConfirm] = useState(false)
-  const [cancelling, setCancelling] = useState(false)
   
   // Work Order Lookup state
   const [showWOLookup, setShowWOLookup] = useState(false)
@@ -432,6 +429,14 @@ export default function Mainframe({ user, profile, canCreateWorkOrders = false, 
       })()
 
       setOutsourcedCount((atVendorCount || 0) + readyToSendCount + (asmReadyCount || 0))
+
+      // D-ASM-72: the Assembly card counts the builds running now (someone clocked in); paused builds are not counted.
+      if (FEATURES.ASSEMBLY_BOARD) {
+        const { count: running, error: runningErr } = await supabase
+          .from('assembly_builds').select('id', { count: 'exact', head: true }).eq('status', 'in_progress')
+        if (runningErr) console.error('Assembly running count failed:', runningErr)
+        else setAssemblyBuildsRunning(running || 0)
+      }
 
       setLastUpdated(new Date())
       console.log('✅ fetchData complete!')
@@ -938,6 +943,13 @@ export default function Mainframe({ user, profile, canCreateWorkOrders = false, 
     if (onNavPayloadConsumed) onNavPayloadConsumed()
   }, [navPayload])
 
+  // D-ASM-72: /assembly-board opens the Mainframe on the Assembly card. Consume-once, as above.
+  useEffect(() => {
+    if (navPayload?.mainframeView !== 'assembly_board' || !FEATURES.ASSEMBLY_BOARD) return
+    setSelectedView('assembly_board')
+    if (onNavPayloadConsumed) onNavPayloadConsumed()
+  }, [navPayload, onNavPayloadConsumed])
+
   // Get status badge for a job
   const getStatusBadge = (status) => {
     const statusConfig = {
@@ -1242,16 +1254,7 @@ export default function Mainframe({ user, profile, canCreateWorkOrders = false, 
     (job.status === 'pending_compliance' && job.assigned_machine_id) ||
     job.status === 'pending_post_manufacturing'
   )
-  const readyJobs = jobs.filter(job => !job.assigned_machine_id && job.status === 'ready')
-  // SKY21: scheduler needs to see pending_compliance jobs alongside ready ones
-  // so she can plan the queue before compliance approves them.
-  const unassignedPendingCompliance = jobs.filter(job => !job.assigned_machine_id && job.status === 'pending_compliance')
-  const unassignedJobs = [...readyJobs, ...unassignedPendingCompliance]
-  const activeJobs = jobs.filter(job =>
-
-    job.assigned_machine_id && 
-    (job.status === 'assigned' || job.status === 'in_setup' || job.status === 'in_progress')
-  )
+  // D-ASM-72: the Unassigned and Active Jobs lists are gone; the Schedule's Job Pool and the Machine Lineup show them.
 
   const getPriorityColor = (priority) => {
     switch (priority) {
@@ -1263,16 +1266,6 @@ export default function Mainframe({ user, profile, canCreateWorkOrders = false, 
     }
   }
 
-  const getPriorityBorder = (priority) => {
-    switch (priority) {
-      case 'critical': return 'border-red-700'
-      case 'high': return 'border-yellow-700'
-      case 'normal': return 'border-green-700'
-      case 'low': return 'border-gray-700'
-      default: return 'border-gray-700'
-    }
-  }
-
   // Get priority dot color (for WO Lookup)
   const getPriorityDot = (priority) => {
     switch (priority) {
@@ -1281,56 +1274,6 @@ export default function Mainframe({ user, profile, canCreateWorkOrders = false, 
       case 'normal': return 'bg-green-500'
       case 'low': return 'bg-gray-500'
       default: return 'bg-gray-500'
-    }
-  }
-
-  const getStatusDisplay = (status) => {
-    switch (status) {
-      case 'in_setup': return { text: 'Setup', color: 'text-yellow-400' }
-      case 'in_progress': return { text: 'Running', color: 'text-green-400' }
-      case 'assigned': return { text: 'Queued', color: 'text-blue-400' }
-      default: return { text: status.replace('_', ' '), color: 'text-gray-400' }
-    }
-  }
-
-  // Edit job handlers
-  const handleEditClick = (job) => {
-    setEditingJob(job)
-    setEditForm({
-      quantity: job.quantity.toString(),
-      priority: job.priority
-    })
-    setShowEditWarning(true)
-    setShowCancelConfirm(false)
-  }
-
-  const handleEditSave = async () => {
-    if (!editingJob) return
-    
-    setEditSaving(true)
-    try {
-      // Update job and reset to pending_compliance
-      const { error } = await supabase
-        .from('jobs')
-        .update({
-          quantity: parseInt(editForm.quantity),
-          priority: editForm.priority,
-          status: 'pending_compliance', // Must go back through compliance
-          updated_at: new Date().toISOString()
-        })
-        .eq('id', editingJob.id)
-      
-      if (error) {
-        console.error('Error updating job:', error)
-        alert('Failed to update job')
-      } else {
-        setEditingJob(null)
-        fetchData()
-      }
-    } catch (err) {
-      console.error('Unexpected error:', err)
-    } finally {
-      setEditSaving(false)
     }
   }
 
@@ -1591,41 +1534,6 @@ export default function Mainframe({ user, profile, canCreateWorkOrders = false, 
     }
   }
 
-  const handleCancelJob = async () => {
-    if (!editingJob) return
-    
-    setCancelling(true)
-    try {
-      // Soft delete - set status to cancelled
-      const { error } = await supabase
-        .from('jobs')
-        .update({
-          status: 'cancelled',
-          updated_at: new Date().toISOString()
-        })
-        .eq('id', editingJob.id)
-      
-      if (error) {
-        console.error('Error cancelling job:', error)
-        alert('Failed to cancel job')
-      } else {
-        const { error: releaseErr } = await releaseCOAllocationsIfWODead(supabase, {
-          workOrderId: editingJob.work_order_id,
-          profileId: profile?.id,
-        })
-        if (releaseErr) console.error('Failed to release CO allocations after job cancel:', releaseErr)
-        // Cancelled jobs never create shortfalls; nothing to evaluate.
-        setEditingJob(null)
-        setShowCancelConfirm(false)
-        fetchData()
-      }
-    } catch (err) {
-      console.error('Unexpected error:', err)
-    } finally {
-      setCancelling(false)
-    }
-  }
-
   const handleMissedEntryStart = (job) => {
     setMissedEntryJob(job)
     setMissedEntryForm({ quantity: '', reason: '', production_lot: '', passivation_lot: '' })
@@ -1828,11 +1736,11 @@ export default function Mainframe({ user, profile, canCreateWorkOrders = false, 
         </div>
       </div>
 
-      {/* Stats Bar - ordered to follow process flow. Column count adapts to the
-          Assembly tile's visibility — 7 cols when shown, 6 when hidden, so tiles
-          always span the full row width. */}
+      {/* Stats Bar - ordered to follow process flow. D-ASM-72: Unassigned and Active Jobs are gone (the Schedule's
+          Job Pool and the Machine Lineup show the same jobs) and the Assembly Board is a card. The column count
+          follows the cards shown, so the tiles always span the row. */}
       <div className={`grid grid-cols-2 md:grid-cols-4 gap-4 ${
-        FEATURES.ASSEMBLY_MODULE ? 'lg:grid-cols-7' : 'lg:grid-cols-6'
+        STAT_COLS[4 + (FEATURES.ASSEMBLY_MODULE ? 1 : 0) + (FEATURES.ASSEMBLY_BOARD ? 1 : 0)]
       }`}>
         <StatCard
           id="lineup"
@@ -1849,26 +1757,11 @@ export default function Mainframe({ user, profile, canCreateWorkOrders = false, 
           onClick={setSelectedView}
         />
         <StatCard
-          id="unassigned"
-          label="Unassigned"
-          value={unassignedJobs.length}
-          colorClass="text-yellow-500"
-          borderClass={unassignedJobs.length > 0 ? 'border-yellow-800' : 'border-gray-800'}
-          onClick={setSelectedView}
-        />
-        <StatCard
           id="outsourced"
           label="Outsourced"
           value={outsourcedCount}
           colorClass="text-orange-400"
           borderClass={outsourcedCount > 0 ? 'border-orange-800' : 'border-gray-800'}
-          onClick={setSelectedView}
-        />
-        <StatCard
-          id="active"
-          label="Active Jobs"
-          value={activeJobs.length}
-          colorClass="text-skynet-accent"
           onClick={setSelectedView}
         />
         {FEATURES.ASSEMBLY_MODULE && (
@@ -1878,6 +1771,17 @@ export default function Mainframe({ user, profile, canCreateWorkOrders = false, 
             value={assemblyCount}
             colorClass="text-green-400"
             borderClass={assemblyCount > 0 ? 'border-green-800' : 'border-gray-800'}
+            onClick={setSelectedView}
+          />
+        )}
+        {/* D-ASM-72: the Assembly Board — the number is the builds running now */}
+        {FEATURES.ASSEMBLY_BOARD && (
+          <StatCard
+            id="assembly_board"
+            label="Assembly"
+            value={assemblyBuildsRunning}
+            colorClass="text-green-400"
+            borderClass={assemblyBuildsRunning > 0 ? 'border-green-800' : 'border-gray-800'}
             onClick={setSelectedView}
           />
         )}
@@ -2041,97 +1945,6 @@ export default function Mainframe({ user, profile, canCreateWorkOrders = false, 
         </>
       )}
 
-      {/* Active Jobs View - Updated to show status */}
-      {selectedView === 'active' && (
-        <div className="bg-gray-900 rounded-lg border border-gray-800 p-4">
-          <h3 className="text-skynet-accent font-semibold mb-3 flex items-center gap-2">
-            <span className="w-2 h-2 bg-skynet-accent rounded-full"></span>
-            Active Jobs ({activeJobs.length})
-          </h3>
-          {activeJobs.length === 0 ? (
-            <p className="text-gray-500 text-center py-8">No jobs currently in the lineup</p>
-          ) : (
-            <div className="space-y-2">
-              {activeJobs.map(job => {
-                const statusDisplay = getStatusDisplay(job.status)
-                const isMaintenance = job.is_maintenance || job.work_order?.order_type === 'maintenance'
-                const maintenanceType = job.work_order?.maintenance_type
-                return (
-                  <div 
-                    key={job.id} 
-                    className={`flex items-center justify-between rounded p-3 border-l-4 ${
-                      isMaintenance 
-                        ? maintenanceType === 'unplanned' 
-                          ? 'bg-purple-900/20 border-purple-600' 
-                          : 'bg-blue-900/20 border-blue-600'
-                        : `bg-gray-800 ${getPriorityBorder(job.priority)}`
-                    }`}
-                  >
-                    <div className="flex items-center gap-4">
-                      {isMaintenance ? (
-                        <Wrench size={16} className={maintenanceType === 'unplanned' ? 'text-purple-400' : 'text-blue-400'} />
-                      ) : (
-                        <div className={`w-3 h-3 rounded-full ${getPriorityColor(job.priority)}`}></div>
-                      )}
-                      <div>
-                        <div className="flex items-center gap-2">
-                          <span className="text-white font-mono">
-                            {isMaintenance ? job.job_number : (job.component?.part_number || job.job_number)}
-                          </span>
-                          <span className="text-gray-500">•</span>
-                          <span className="text-gray-400">{job.work_order?.wo_number}</span>
-                          {isMaintenance && (
-                            <span className={`text-xs px-1.5 py-0.5 rounded ${
-                              maintenanceType === 'unplanned'
-                                ? 'bg-purple-600 text-white'
-                                : 'bg-blue-600 text-white'
-                            }`}>
-                              {maintenanceType === 'unplanned' ? 'UNPLANNED' : 'PLANNED'}
-                            </span>
-                          )}
-                        </div>
-                        <div className="text-sm text-gray-500">
-                          {isMaintenance ? (
-                            <span className={maintenanceType === 'unplanned' ? 'text-purple-400' : 'text-blue-400'}>
-                              {job.maintenance_description || job.work_order?.notes || 'Maintenance'}
-                            </span>
-                          ) : (
-                            <>
-                              <span className="text-skynet-accent font-mono">{job.job_number}</span>
-                              <span className="mx-2">•</span>
-                              {(() => {
-                                const eq = getEffectiveQty(job)
-                                return eq.verified
-                                  ? <span>Qty: <span className="text-white">{eq.qty}</span><span className="text-gray-500">/{job.quantity}</span></span>
-                                  : <span>Qty: {job.quantity}</span>
-                              })()}
-                            </>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-                    <div className="text-right flex flex-col items-end gap-1">
-                      <span className="text-skynet-accent text-sm">{job.assigned_machine?.name}</span>
-                      <p className={`text-xs ${statusDisplay.color}`}>{statusDisplay.text}</p>
-                      {job.compliance_outcome === 'flag' && (
-                        <span className="inline-flex items-center gap-1 text-xs text-amber-400">
-                          <Flag size={10} /> Flagged
-                        </span>
-                      )}
-                      {job.compliance_outcome === 'rework' && (
-                        <span className="inline-flex items-center gap-1 text-xs text-amber-400">
-                          <AlertCircle size={10} /> Rework
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                )
-              })}
-            </div>
-          )}
-        </div>
-      )}
-
       {/* Pending Compliance View */}
       {selectedView === 'compliance' && (
         <>
@@ -2152,248 +1965,6 @@ export default function Mainframe({ user, profile, canCreateWorkOrders = false, 
             />
           )}
         </>
-      )}
-
-      {/* Unassigned Jobs View */}
-      {selectedView === 'unassigned' && (
-        <div className="bg-gray-900 rounded-lg border p-4 border-yellow-800">
-          <h3 className="font-semibold mb-3 flex items-center gap-2 text-yellow-500">
-            <span className="w-2 h-2 rounded-full animate-pulse bg-yellow-500"></span>
-            Ready for Assignment ({unassignedJobs.length})
-          </h3>
-          {unassignedJobs.length === 0 ? (
-            <p className="text-gray-500 text-center py-8">No jobs awaiting assignment</p>
-          ) : (
-            <div className="space-y-2">
-              {unassignedJobs.map(job => (
-                <div
-                  key={job.id}
-                  className={`rounded p-3 border-l-4 bg-gray-800 ${getPriorityBorder(job.priority)}`}
-                >
-                  <div className="flex items-start justify-between">
-                    <div className="flex items-start gap-4">
-                      <div className={`w-3 h-3 rounded-full mt-1 ${getPriorityColor(job.priority)}`}></div>
-                      <div>
-                        <div className="flex items-center gap-2 mb-1 flex-wrap">
-                          <span className="font-mono text-white">{job.component?.part_number || job.job_number}</span>
-                          <span className="text-gray-500">•</span>
-                          <span className="text-gray-400">{job.work_order?.wo_number}</span>
-                          {job.has_open_shortfall && (
-                            <span
-                              className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded bg-red-950/60 text-red-300 border border-red-700"
-                              title="This job has an unresolved shortfall — Scheduler review needed"
-                            >
-                              <AlertTriangle size={10} /> Shortfall
-                            </span>
-                          )}
-                          {job.status === 'pending_compliance' && (
-                            <span
-                              className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded bg-amber-900/50 text-amber-400 border border-amber-700"
-                              title="Awaiting compliance approval — not yet ready for the floor"
-                            >
-                              <Clock size={10} /> Pending Compliance
-                            </span>
-                          )}
-                        </div>
-                        <div className="text-sm text-gray-500">
-                          <span className="text-skynet-accent font-mono">{job.job_number}</span>
-                          <span className="mx-2">•</span>
-                          {(() => {
-                            const eq = getEffectiveQty(job)
-                            return eq.verified
-                              ? <span>Qty: <span className="text-white">{eq.qty}</span><span className="text-gray-500">/{job.quantity}</span></span>
-                              : <span>Qty: {job.quantity}</span>
-                          })()}
-                        </div>
-                      </div>
-                    </div>
-                    <div className="text-right flex flex-col items-end gap-2">
-                      <span className="text-yellow-500 text-sm">Needs Assignment</span>
-                      {job.compliance_outcome === 'flag' && (
-                        <span className="inline-flex items-center gap-1 text-xs text-amber-400">
-                          <Flag size={10} /> Flagged
-                        </span>
-                      )}
-                      {job.compliance_outcome === 'rework' && (
-                        <span className="inline-flex items-center gap-1 text-xs text-amber-400">
-                          <AlertCircle size={10} /> Rework
-                        </span>
-                      )}
-                      {canWrite && (
-                        <button
-                          onClick={() => handleEditClick(job)}
-                          className="flex items-center gap-1 text-xs text-gray-400 hover:text-skynet-accent transition-colors px-2 py-1 rounded hover:bg-gray-700"
-                        >
-                          <Edit3 size={12} />
-                          Edit
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* Edit Job Modal */}
-      {editingJob && (
-        <div
-          className="fixed inset-0 bg-black/50 flex items-center justify-center z-50"
-        >
-          <div 
-            className="bg-gray-900 rounded-lg border border-gray-700 p-6 max-w-md w-full mx-4 shadow-xl"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-start justify-between mb-4">
-              <div>
-                <h3 className="text-xl font-bold text-white flex items-center gap-2">
-                  <Edit3 size={20} className="text-skynet-accent" />
-                  Edit Job
-                </h3>
-                <p className="text-gray-400">{editingJob.job_number}</p>
-              </div>
-              <button
-                onClick={() => setEditingJob(null)}
-                className="text-gray-500 hover:text-white transition-colors"
-              >
-                <X size={24} />
-              </button>
-            </div>
-
-            {/* Warning Banner - only show when not in cancel mode */}
-            {showEditWarning && !showCancelConfirm && (
-              <div className="bg-yellow-900/30 border border-yellow-700 rounded-lg p-4 mb-4">
-                <div className="flex items-start gap-3">
-                  <AlertTriangle size={20} className="text-yellow-500 flex-shrink-0 mt-0.5" />
-                  <div>
-                    <p className="text-yellow-400 font-medium">Compliance Review Required</p>
-                    <p className="text-yellow-300/70 text-sm mt-1">
-                      Edited jobs must go back through the compliance review stage before they can be scheduled.
-                    </p>
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {/* Job Info */}
-            <div className="bg-gray-800 rounded-lg p-3 mb-4">
-              <p className="text-skynet-accent font-mono">{editingJob.component?.part_number}</p>
-              <p className="text-gray-400 text-sm">{editingJob.work_order?.wo_number}</p>
-            </div>
-
-            {/* Cancel Confirmation View */}
-            {showCancelConfirm ? (
-              <div className="space-y-4">
-                <div className="bg-red-900/30 border border-red-700 rounded-lg p-4">
-                  <div className="flex items-start gap-3">
-                    <Trash2 size={20} className="text-red-500 flex-shrink-0 mt-0.5" />
-                    <div>
-                      <p className="text-red-400 font-medium">Cancel this job?</p>
-                      <p className="text-red-300/70 text-sm mt-1">
-                        This will permanently cancel <span className="font-mono text-white">{editingJob.job_number}</span>. 
-                        The job will be removed from all queues and cannot be recovered.
-                      </p>
-                    </div>
-                  </div>
-                </div>
-
-                <div className="flex items-center justify-end gap-3 pt-4 border-t border-gray-700">
-                  <button
-                    onClick={() => setShowCancelConfirm(false)}
-                    className="px-4 py-2 text-gray-400 hover:text-white transition-colors"
-                  >
-                    Go Back
-                  </button>
-                  <button
-                    onClick={handleCancelJob}
-                    disabled={cancelling}
-                    className="flex items-center gap-2 px-4 py-2 bg-red-600 hover:bg-red-500 text-white font-medium rounded transition-colors disabled:opacity-50"
-                  >
-                    {cancelling ? (
-                      <>
-                        <Loader2 size={16} className="animate-spin" />
-                        Cancelling...
-                      </>
-                    ) : (
-                      <>
-                        <Trash2 size={16} />
-                        Yes, Cancel Job
-                      </>
-                    )}
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <>
-                {/* Edit Form */}
-                <div className="space-y-4">
-                  <div>
-                    <label className="block text-gray-400 text-sm mb-1">Quantity</label>
-                    <input
-                      type="number"
-                      min="1"
-                      value={editForm.quantity}
-                      onChange={(e) => setEditForm(prev => ({ ...prev, quantity: e.target.value }))}
-                      className="w-full px-3 py-2 bg-gray-800 border border-gray-700 rounded text-white focus:outline-none focus:border-skynet-accent"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-gray-400 text-sm mb-1">Priority</label>
-                    <select
-                      value={editForm.priority}
-                      onChange={(e) => setEditForm(prev => ({ ...prev, priority: e.target.value }))}
-                      className="w-full px-3 py-2 bg-gray-800 border border-gray-700 rounded text-white focus:outline-none focus:border-skynet-accent"
-                    >
-                      <option value="critical">Critical</option>
-                      <option value="high">High</option>
-                      <option value="normal">Normal</option>
-                      <option value="low">Low</option>
-                    </select>
-                  </div>
-                </div>
-
-                {/* Cancel Job Button */}
-                <button
-                  onClick={() => setShowCancelConfirm(true)}
-                  className="w-full mt-4 py-2 px-3 text-red-400 hover:text-red-300 hover:bg-red-900/20 border border-red-800/50 hover:border-red-700 rounded transition-colors flex items-center justify-center gap-2 text-sm"
-                >
-                  <Trash2 size={14} />
-                  Cancel Job
-                </button>
-
-                {/* Actions */}
-                <div className="flex items-center justify-end gap-3 mt-4 pt-4 border-t border-gray-700">
-                  <button
-                    onClick={() => setEditingJob(null)}
-                    className="px-4 py-2 text-gray-400 hover:text-white transition-colors"
-                  >
-                    Close
-                  </button>
-                  <button
-                    onClick={handleEditSave}
-                    disabled={editSaving || !editForm.quantity}
-                    className="flex items-center gap-2 px-4 py-2 bg-skynet-accent hover:bg-blue-600 text-white font-medium rounded transition-colors disabled:opacity-50"
-                  >
-                    {editSaving ? (
-                      <>
-                        <Loader2 size={16} className="animate-spin" />
-                        Saving...
-                      </>
-                    ) : (
-                      <>
-                        <Edit3 size={16} />
-                        Save & Send to Compliance
-                      </>
-                    )}
-                  </button>
-                </div>
-              </>
-            )}
-          </div>
-        </div>
       )}
 
       {/* Create Work Order Modal */}
@@ -2422,6 +1993,11 @@ export default function Mainframe({ user, profile, canCreateWorkOrders = false, 
         <div className="bg-gray-900 border border-gray-800 rounded-lg p-8 text-center text-gray-400">
           The Assembly module is currently disabled. Contact your administrator if you need access.
         </div>
+      )}
+
+      {/* D-ASM-72: the Assembly Board as a Mainframe view — full for admin and assembly, view only for everyone else */}
+      {selectedView === 'assembly_board' && FEATURES.ASSEMBLY_BOARD && (
+        <AssemblyBoard profile={profile} />
       )}
 
       {/* TCO Review View */}

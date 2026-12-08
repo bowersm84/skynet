@@ -45,11 +45,25 @@ export function queueRows(requests = [], production = []) {
   })
 }
 
-// "of 600 ordered" when the cleared components make fewer than the work order asks for.
+// "of 600 ordered" when the cleared components make fewer than the work order asks for, and "100 built" once earlier
+// builds of the work order have made some (D-ASM-70: a work order can have several builds).
 export function orderedNote(w) {
   const build = num(w?.build_quantity)
   const ordered = num(w?.wo_quantity)
-  return build !== null && ordered !== null && build < ordered ? `of ${ordered.toLocaleString()} ordered` : null
+  const built = num(w?.already_built) || 0
+  const parts = []
+  if (build !== null && ordered !== null && build < ordered) parts.push(`of ${ordered.toLocaleString()} ordered`)
+  if (built > 0) parts.push(`${built.toLocaleString()} built`)
+  return parts.length ? parts.join(' · ') : null
+}
+
+// D-ASM-70: a work order whose components are still in production is offered in part — what the cleared batches make
+// now. The row says so; its tooltip lists what each component has cleared so far.
+export const PARTIAL_LABEL = 'Partial — components still in production'
+export function partialTitle(w) {
+  const comps = (w?.components_cleared || []).map((c) =>
+    `${c.component}: ${Number(c.cleared || 0).toLocaleString()} cleared${c.still_in_production ? ', still in production' : ''}`)
+  return ['Build what is cleared now. The rest comes back to the queue as more batches are approved.', ...comps].join('\n')
 }
 
 // The queue's part numbers, once each — the one componentStock() call per load.

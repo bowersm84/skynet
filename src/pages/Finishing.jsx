@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { supabase } from '../lib/supabase'
-import { kioskAuthLockedMessage, isKioskOnly, KIOSK_ONLY_MESSAGE } from '../lib/kioskAuth'
+import { kioskAuthLockedMessage, isKioskOnly, KIOSK_ONLY_MESSAGE, KIOSK_UNREACHABLE_MESSAGE } from '../lib/kioskAuth'
 import { uploadDocument, getDocumentUrl } from '../lib/s3'
 import { buildTravelerHTML, fetchCOAllocationsForTraveler, fetchAssemblyChainForTraveler, fetchMergeInfoForTraveler } from '../lib/traveler'
 import { summarizeWOAllocations, formatWODueDate } from '../lib/workOrderDisplay'
@@ -1065,7 +1065,7 @@ export default function Finishing() {
       // reads profiles.pin_code. The anchor is the first finishing TANK by code
       // (the row the session watcher and the kiosk_sessions insert below use);
       // with no commissioned tank, the first active commissioned machine.
-      const { data: tanks } = await supabase
+      const { data: tanks, error: tanksErr } = await supabase
         .from('machines')
         .select('id')
         .eq('machine_type', 'finishing')
@@ -1074,11 +1074,13 @@ export default function Finishing() {
         .eq('is_commissioned', true)
         .order('code', { ascending: true })
         .limit(1)
+      if (tanksErr) { setAuthError(KIOSK_UNREACHABLE_MESSAGE); setPin(''); return } // D-ASM-71
       let anchorId = tanks?.[0]?.id
       if (!anchorId) {
-        const { data: anyMachine } = await supabase
+        const { data: anyMachine, error: anyErr } = await supabase
           .from('machines').select('id').eq('is_active', true).eq('is_commissioned', true)
           .order('display_order').limit(1)
+        if (anyErr) { setAuthError(KIOSK_UNREACHABLE_MESSAGE); setPin(''); return } // D-ASM-71
         anchorId = anyMachine?.[0]?.id
       }
       if (!anchorId) { setAuthError('No active machine available'); setPin(''); return }

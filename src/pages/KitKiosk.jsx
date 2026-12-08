@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { supabase } from '../lib/supabase'
-import { kioskAuthLockedMessage, isKioskOnly, KIOSK_ONLY_MESSAGE } from '../lib/kioskAuth'
+import { kioskAuthLockedMessage, isKioskOnly, KIOSK_ONLY_MESSAGE, KIOSK_UNREACHABLE_MESSAGE } from '../lib/kioskAuth'
 import { FEATURES } from '../config'
 import PinPad from '../components/PinPad'
 import KitSearch from '../components/kitregistry/KitSearch'
@@ -279,10 +279,11 @@ export default function KitKiosk() {
       // The function needs an active machine to mint the JWT but binds no
       // session to it, so any commissioned machine works as an anchor.
       // `machines` allows anon reads of active machines, so this works pre-login.
-      const { data: anchor } = await supabase
+      const { data: anchor, error: anchorErr } = await supabase
         .from('machines').select('id')
         .eq('is_active', true).eq('is_commissioned', true)
         .order('display_order').limit(1)
+      if (anchorErr) { setBootError(KIOSK_UNREACHABLE_MESSAGE); setBootPin(''); return } // D-ASM-71
       const anchorId = anchor?.[0]?.id
       if (!anchorId) { setBootError('No active machine available'); setBootPin(''); return }
 

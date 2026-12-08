@@ -3,7 +3,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  queueRows, orderedNote, queuePartNumbers, stockByPart, componentNeed, canBuild, estDay, estText,
+  queueRows, orderedNote, partialTitle, PARTIAL_LABEL, queuePartNumbers, stockByPart, componentNeed, canBuild, estDay, estText,
   componentEstimates, pipelineEstimates, scheduleText, clearedText, finishingNote, QUEUE_SOURCES,
 } from './assemblyQueueMath.js'
 
@@ -31,6 +31,21 @@ test('queue: "of N ordered" only when the cleared components make fewer', () => 
   assert.equal(orderedNote({ build_quantity: 400, wo_quantity: 1500 }), 'of 1,500 ordered')
   assert.equal(orderedNote({ build_quantity: 500, wo_quantity: 500 }), null)
   assert.equal(orderedNote({ build_quantity: null, wo_quantity: 500 }), null)
+  // D-ASM-70: what earlier builds of the work order made
+  assert.equal(orderedNote({ build_quantity: 50, wo_quantity: 150, already_built: 100 }), 'of 150 ordered · 100 built')
+  assert.equal(orderedNote({ build_quantity: 50, wo_quantity: 50, already_built: 0 }), null)
+})
+
+test('queue: a partial work order says what each component has cleared (D-ASM-70)', () => {
+  const t = partialTitle({ components_cleared: [
+    { component: 'SKYTEST-STUD', cleared: 1030, per: 1, still_in_production: true },
+    { component: 'SKYTEST-CUP', cleared: 2000, per: 1, still_in_production: false },
+  ] })
+  assert.equal(t.split('\n').length, 3)
+  assert.ok(t.includes('SKYTEST-STUD: 1,030 cleared, still in production'))
+  assert.ok(t.includes('SKYTEST-CUP: 2,000 cleared') && !t.includes('SKYTEST-CUP: 2,000 cleared,'))
+  assert.equal(partialTitle(null).split('\n').length, 1)
+  assert.ok(PARTIAL_LABEL.startsWith('Partial'))
 })
 
 test('component stock: needed, Short / Low / OK, can build', () => {

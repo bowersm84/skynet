@@ -94,10 +94,11 @@ export async function componentStock(partNumbers) {
   if (!parts.length) return []
   return (await rpc('assembly_component_stock', { p_part_numbers: parts })) || []
 }
-// Create a production work order's build (admin / assembly; raises the reason when it cannot).
+// Create a production work order's build (admin / assembly; raises the reason when it cannot). quantity: how many to
+// build now, 1 to what the cleared components can make (D-ASM-70); left out, the server builds all it can.
 // → { id, build_number }; build_number is null if the read-back fails (the build is made either way).
-export async function createBuildForWo(woaId) {
-  const id = await rpc('assembly_build_create_for_wo', { p_woa_id: woaId })
+export async function createBuildForWo(woaId, quantity = null) {
+  const id = await rpc('assembly_build_create_for_wo', { p_woa_id: woaId, p_quantity: quantity })
   const { data } = await supabase.from('assembly_builds').select('build_number').eq('id', id).maybeSingle()
   return { id, build_number: data?.build_number || null }
 }

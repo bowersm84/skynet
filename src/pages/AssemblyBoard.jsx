@@ -19,7 +19,7 @@ import { releasedMessage } from '../lib/assemblyReviewMath'
 import { workOrderLine } from '../lib/assemblyClearanceMath'
 import { operatorLabel } from '../lib/assemblyKioskMath'
 import {
-  QUEUE_SOURCES, STOCK_STATUS_LABELS, PIPELINE_FIRST, queueRows, orderedNote, queuePartNumbers, stockByPart, componentNeed,
+  QUEUE_SOURCES, STOCK_STATUS_LABELS, PIPELINE_FIRST, queueRows, orderedNote, partialTitle, PARTIAL_LABEL, queuePartNumbers, stockByPart, componentNeed,
   canBuild, estText, componentEstimates, pipelineEstimates, scheduleText, clearedText, finishingNote,
 } from '../lib/assemblyQueueMath'
 
@@ -91,7 +91,7 @@ export default function AssemblyBoard({ profile }) {
   const [stockError, setStockError] = useState(null)
   const [pipeline, setPipeline] = useState([])
   const [pipeError, setPipeError] = useState(null)
-  const [rowError, setRowError] = useState(null)     // { key, message }: why Create build failed, on that queue row
+  const [woFor, setWoFor] = useState(null)           // a production queue row → Create build dialog (D-ASM-70)
 
   const load = useCallback(async () => {
     try {
@@ -156,17 +156,18 @@ export default function AssemblyBoard({ profile }) {
     }
   }
 
-  // D-ASM-68: create a production work order's build from its queue row. The server's sentence on failure is shown on
-  // that row.
-  const createForWo = async (q) => {
+  // D-ASM-68 / D-ASM-70: create a production work order's build from its queue row, for the quantity chosen in the
+  // dialog. The server's sentence on failure is shown in the dialog, where Jody is looking.
+  const createForWo = async (q, quantity) => {
     setBusy(true)
-    setRowError(null)
+    setCreateError(null)
     try {
-      const made = await createBuildForWo(q.row.work_order_assembly_id)
+      const made = await createBuildForWo(q.row.work_order_assembly_id, quantity)
       setStatus({ type: 'success', message: `Build ${made.build_number ? `${made.build_number} ` : ''}created for ${q.row.wo_number}.` })
+      setWoFor(null)
       await load()
     } catch (e) {
-      setRowError({ key: q.key, message: e?.message || String(e) })
+      setCreateError(e?.message || String(e))
     } finally {
       setBusy(false)
     }
@@ -208,19 +209,20 @@ export default function AssemblyBoard({ profile }) {
   const awaitingRelease = builds.filter((b) => b.status === 'complete')
   const queue = useMemo(() => queueRows(requests, production), [requests, production])
 
-  if (!canAct) {
-    return <div className="max-w-3xl mx-auto p-6 text-gray-400">The Assembly Board is for the assembly team and admins.</div>
-  }
-
+  // D-ASM-72: the board is a Mainframe view. Admin and assembly run it; everyone else sees it with no buttons (the
+  // RPCs refuse other roles anyway). Post cards and clearance adds keep their own role checks.
   return (
-    <div className="max-w-[1800px] mx-auto p-6 space-y-6 pb-16">
+    <div className="space-y-6">
       <div className="flex justify-between items-center">
         <div>
-          <h2 className="text-2xl font-bold text-white">Assembly Board</h2>
+          <h2 className="text-2xl font-bold text-white flex items-center gap-2">
+            Assembly Board
+            {!canAct && <Chip className="bg-gray-800 text-gray-400 border-gray-700">View only</Chip>}
+          </h2>
           <p className="text-gray-500 text-sm mt-1">The assembly queue, builds by assembler, release — the kiosk runs the builds (S17)</p>
         </div>
         <div className="flex items-center gap-2">
-          <button onClick={() => setScratchOpen(true)} className={btnPrimary}><Plus size={12} /> Build from scratch</button>
+          {canAct && <button onClick={() => setScratchOpen(true)} className={btnPrimary}><Plus size={12} /> Build from scratch</button>}
           <button onClick={() => { setLoading(true); load() }} disabled={loading}
             className="flex items-center gap-2 px-3 py-2 rounded text-sm text-gray-400 hover:text-white hover:bg-gray-800 disabled:opacity-50">
             <RefreshCw size={14} className={loading ? 'animate-spin' : ''} /> Refresh
@@ -243,7 +245,7 @@ export default function AssemblyBoard({ profile }) {
         <>
           {/* 1. Assembly queue (S17 D4b, D-ASM-68): Order Queue requests and production work orders, by due date */}
           <AssemblyQueue rows={queue} partInfo={partInfo} stock={stock} stockError={stockError} prodError={prodError}
-            busy={busy} rowError={rowError} onCreateOrder={(r) => setCreateFor(r)} onCreateWo={createForWo} />
+            busy={busy} canAct={canAct} onCreateOrder={(r) => setCreateFor(r)} onCreateWo={(q) => { setCreateError(null); setWoFor(q) }} />
 
           {/* 2. Builds by assembler */}
           <section>
@@ -269,7 +271,7 @@ export default function AssemblyBoard({ profile }) {
                   </div>
                   <div className="p-2 space-y-2">
                     {col.builds.map((b) => (
-                      <BuildCard key={b.id} build={b} lotPrefix={lotPrefix} busy={busy}
+                      <BuildCard key={b.id} build={b} lotPrefix={lotPrefix} busy={busy} canAct={canAct}
                         onAssign={() => setAssignFor(b)}
                         onCancel={() => setCancelFor(b)}
                         onRelease={() => setReviewFor(b)}
@@ -285,8 +287,9 @@ export default function AssemblyBoard({ profile }) {
           {/* 4. Awaiting release / Ready to post */}
           <section className="grid md:grid-cols-2 gap-3">
             <ShortList title="Awaiting release" empty="Nothing complete and waiting." rows={awaitingRelease}
-              render={(b) => (
-                <button disabled={busy} onClick={() => setReviewFor(b)} className={btnPrimary}>Review and release</button>
+              render={(b) => (canAct
+                ? <button disabled={busy} onClick={() => setReviewFor(b)} className={btnPrimary}>Review and release</button>
+                : <span className="text-xs text-gray-500">Waiting for release</span>
               )} />
             {/* S17 D1 (D-ASM-54): the same post cards as the Order Queue's Ready to post tab, compact. */}
             <div className="bg-gray-900 rounded-lg border border-gray-800">
@@ -311,6 +314,11 @@ export default function AssemblyBoard({ profile }) {
         <CreateFromRequestDialog request={createFor} description={partInfo[createFor.part_id]} busy={busy} error={createError}
           onClose={() => { setCreateFor(null); setCreateError(null) }}
           onCreate={(args) => create(args, `Build created for ${args.partNumber}.`, () => setCreateFor(null))} />
+      )}
+      {woFor && (
+        <CreateFromWoDialog q={woFor} description={woFor.row.part_description} busy={busy} error={createError}
+          onClose={() => { setWoFor(null); setCreateError(null) }}
+          onCreate={(quantity) => createForWo(woFor, quantity)} />
       )}
       {scratchOpen && (
         <CreateFromScratchDialog busy={busy} error={createError} onClose={() => { setScratchOpen(false); setCreateError(null) }}
@@ -338,7 +346,7 @@ export default function AssemblyBoard({ profile }) {
   )
 }
 
-function BuildCard({ build: b, lotPrefix, busy, onAssign, onCancel, onRelease, onLinkMo, onRetryMo }) {
+function BuildCard({ build: b, lotPrefix, busy, canAct, onAssign, onCancel, onRelease, onLinkMo, onRetryMo }) {
   const p = PRIORITY_STYLE[b.priority] || PRIORITY_STYLE.normal
   const released = b.status === 'released'
   return (
@@ -380,7 +388,7 @@ function BuildCard({ build: b, lotPrefix, busy, onAssign, onCancel, onRelease, o
       {b.fb_mo_state === 'error' && (
         <div className="text-red-300 bg-red-950/40 border border-red-900 rounded px-2 py-1 space-y-1">
           <div>{b.fb_mo_error || 'The bridge could not create the MO.'}</div>
-          {b.status !== 'cancelled' && <button disabled={busy} onClick={onRetryMo} className={`${btn} bg-gray-800 border-gray-700 text-gray-200 hover:text-white`}>Retry</button>}
+          {canAct && b.status !== 'cancelled' && <button disabled={busy} onClick={onRetryMo} className={`${btn} bg-gray-800 border-gray-700 text-gray-200 hover:text-white`}>Retry</button>}
         </div>
       )}
       {/* S17 D2b (D-ASM-63): the lead sent this build back from the release review */}
@@ -392,7 +400,7 @@ function BuildCard({ build: b, lotPrefix, busy, onAssign, onCancel, onRelease, o
       )}
       {released ? (
         <Chip className="bg-blue-900/40 text-blue-300 border-blue-800" title={b.released_at ? `Released ${formatDateTime(b.released_at)}` : ''}>{POST_STATUS_LABELS[b.fb_post_status] || b.fb_post_status}</Chip>
-      ) : (
+      ) : canAct && (
         <div className="flex gap-1 pt-1">
           {['requested', 'assigned'].includes(b.status) && (
             <>
@@ -452,7 +460,7 @@ const bar = (kind) => ({ boxShadow: `inset 4px 0 0 ${QUEUE_SOURCES[kind].color}`
 // One table, two kinds of row: Order Queue requests (sky blue — Ashley picked the line to the Assembly location, the
 // components are on hand) and production work orders (violet — components machined and cleared). Each row opens to
 // the stock of its components (one assembly_component_stock read per load, for every part in the queue).
-function AssemblyQueue({ rows, partInfo, stock, stockError, prodError, busy, rowError, onCreateOrder, onCreateWo }) {
+function AssemblyQueue({ rows, partInfo, stock, stockError, prodError, busy, canAct, onCreateOrder, onCreateWo }) {
   const [open, setOpen] = useState(() => new Set())
   const toggle = (key) => setOpen((s) => {
     const n = new Set(s)
@@ -497,7 +505,7 @@ function AssemblyQueue({ rows, partInfo, stock, stockError, prodError, busy, row
             {rows.map((q) => (
               <QueueRow key={q.key} q={q} description={q.kind === 'order' ? partInfo[q.row.part_id] : q.row.part_description}
                 components={stock ? stock[q.part_number] || [] : null} stockError={stockError} open={open.has(q.key)}
-                onToggle={() => toggle(q.key)} busy={busy} error={rowError?.key === q.key ? rowError.message : null}
+                onToggle={() => toggle(q.key)} busy={busy} canAct={canAct}
                 onCreate={() => (q.kind === 'order' ? onCreateOrder(q.row) : onCreateWo(q))} />
             ))}
           </tbody>
@@ -509,7 +517,7 @@ function AssemblyQueue({ rows, partInfo, stock, stockError, prodError, busy, row
 
 const QUEUE_COLS = 9
 
-function QueueRow({ q, description, components, stockError, open, onToggle, busy, error, onCreate }) {
+function QueueRow({ q, description, components, stockError, open, onToggle, busy, canAct, onCreate }) {
   const r = q.row
   const wo = q.kind === 'production'
   const blocked = wo && r.blocked_reason
@@ -533,19 +541,21 @@ function QueueRow({ q, description, components, stockError, open, onToggle, busy
           {fmtQty(wo ? q.qty : r.qty_total)}
           {ordered && <div className="text-xs text-gray-500 font-sans">{ordered}</div>}
         </td>
-        <td className="px-3 py-2 font-mono text-xs text-gray-400">{wo ? <span className="text-gray-200">{r.wo_number}</span> : r.request_count}</td>
+        <td className="px-3 py-2 font-mono text-xs text-gray-400">
+          {wo ? <span className="text-gray-200">{r.wo_number}</span> : r.request_count}
+          {wo && r.partial && <div className="font-sans text-amber-300 whitespace-nowrap cursor-help" title={partialTitle(r)}>{PARTIAL_LABEL}</div>}
+        </td>
         <td className="px-3 py-2 font-mono text-xs">{formatDateShort(q.due)}</td>
         <td className="px-3 py-2 text-xs text-gray-400">{wo ? r.customer || '—' : <span className="font-mono">{r.lines}</span>}</td>
         <td className="px-3 py-2 text-right">
-          <button disabled={busy || !!blocked} title={blocked || ''} onClick={onCreate} className={btnPrimary}>Create build</button>
+          {canAct && <button disabled={busy || !!blocked} title={blocked || ''} onClick={onCreate} className={btnPrimary}>Create build</button>}
         </td>
       </tr>
-      {(blocked || (wo && r.note) || error) && (
+      {(blocked || (wo && r.note)) && (
         <tr>
           <td colSpan={QUEUE_COLS} className="px-3 pb-2 pt-0 space-y-1" style={bar(q.kind)}>
             {blocked && <div className="pl-3 text-xs text-amber-300">{r.blocked_reason}</div>}
             {wo && r.note && <div className="pl-3 text-xs text-gray-500">{r.note}</div>}
-            {error && <div className="pl-3"><CreateError message={error} /></div>}
           </td>
         </tr>
       )}
@@ -745,6 +755,36 @@ function CreateFromRequestDialog({ request, description, busy, error, onClose, o
         <button onClick={onClose} className="px-3 py-1.5 text-xs text-gray-400 hover:text-white">Close</button>
         <button disabled={busy || !(Number.isInteger(n) && n > 0)} className={btnPrimary}
           onClick={() => onCreate({ partNumber: request.part_number, quantity: n, buildKind: 'order', priority, note, requestIds: request.request_ids })}>
+          {busy && <Loader2 size={12} className="animate-spin" />} Create build
+        </button>
+      </div>
+    </Modal>
+  )
+}
+
+// D-ASM-70: a production work order's build. Quantity starts at what the cleared components can make now — the most
+// the server allows — and Jody can build fewer. The server checks the number again and says why when it refuses.
+function CreateFromWoDialog({ q, description, busy, error, onClose, onCreate }) {
+  const r = q.row
+  const max = Number(q.qty || 0)
+  const [qty, setQty] = useState(String(max))
+  const n = Number(qty)
+  const ok = Number.isInteger(n) && n > 0 && n <= max
+  const ordered = orderedNote(r)
+  return (
+    <Modal title={`Create build — ${r.wo_number} · ${r.part_number}`} onClose={onClose}>
+      {description && <p className="text-xs text-gray-500">{description}</p>}
+      <label className="block text-xs text-gray-400">Quantity
+        <input value={qty} onChange={(e) => setQty(e.target.value)} inputMode="numeric" className={`${field} mt-1`} />
+      </label>
+      <p className="text-xs text-gray-500">
+        Up to {fmtQty(max)} now: what the cleared components can make{ordered ? ` (${ordered})` : ''}.
+        {r.partial ? ' The rest comes back to the queue as more batches are approved.' : ''}
+      </p>
+      {error && <CreateError message={error} />}
+      <div className="flex justify-end gap-2 pt-1">
+        <button onClick={onClose} className="px-3 py-1.5 text-xs text-gray-400 hover:text-white">Close</button>
+        <button disabled={busy || !ok} className={btnPrimary} onClick={() => onCreate(n)}>
           {busy && <Loader2 size={12} className="animate-spin" />} Create build
         </button>
       </div>

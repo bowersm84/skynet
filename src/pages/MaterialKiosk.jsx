@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { supabase } from '../lib/supabase'
-import { kioskAuthLockedMessage, isKioskOnly, KIOSK_ONLY_MESSAGE } from '../lib/kioskAuth'
+import { kioskAuthLockedMessage, isKioskOnly, KIOSK_ONLY_MESSAGE, KIOSK_UNREACHABLE_MESSAGE } from '../lib/kioskAuth'
 import { FEATURES } from '../config'
 import { lotAllowed, deriveConsumed } from '../lib/materialIssues'
 import PinPad from '../components/PinPad'
@@ -149,9 +149,10 @@ export default function MaterialKiosk() {
       // allows anon reads of active machines, so this fetch works pre-login.
       // is_commissioned matters: kiosk-authenticate rejects an uncommissioned
       // machine, so anchoring on one would 401 the rack (D-KSTC-09).
-      const { data: anchor } = await supabase
+      const { data: anchor, error: anchorErr } = await supabase
         .from('machines').select('id').eq('is_active', true).eq('is_commissioned', true)
         .order('display_order').limit(1)
+      if (anchorErr) { setAuthError(KIOSK_UNREACHABLE_MESSAGE); setPin(''); return } // D-ASM-71
       const anchorId = anchor?.[0]?.id
       if (!anchorId) { setAuthError('No active machine available'); setPin(''); return }
 

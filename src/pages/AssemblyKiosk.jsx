@@ -20,7 +20,7 @@ import { FEATURES } from '../config'
 import PinPad from '../components/PinPad'
 import AvatarPicker, { Avatar } from '../components/AvatarPicker'
 import { setAvatar } from '../lib/avatars'
-import { kioskAuthLockedMessage } from '../lib/kioskAuth'
+import { kioskAuthLockedMessage, KIOSK_UNREACHABLE_MESSAGE } from '../lib/kioskAuth'
 import { BUILD_KIND_LABELS, STEP_TYPE_LABELS } from '../lib/assembly'
 import {
   listKioskBuilds, getKioskBuild, myOpenSession, listComponents, startBuild, clockIn, clockOut, signStep, closeoutBuild,
@@ -1239,9 +1239,10 @@ function AssemblyKioskApp() {
       if (leftover) await supabase.auth.signOut({ scope: 'local' })
 
       // kiosk-authenticate needs an active machine as an anchor but binds nothing to it (D-KSTC-09).
-      const { data: anchor } = await supabase
+      const { data: anchor, error: anchorErr } = await supabase
         .from('machines').select('id').eq('is_active', true).eq('is_commissioned', true)
         .order('display_order').limit(1)
+      if (anchorErr) { setAuthError(KIOSK_UNREACHABLE_MESSAGE); return } // D-ASM-71
       const anchorId = anchor?.[0]?.id
       if (!anchorId) { setAuthError('No active machine available'); return }
 

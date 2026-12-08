@@ -5406,3 +5406,33 @@ Matt's notes of December 8, 2026. A work order whose machined components are cle
 
 ### D-ASM-69 — The post picks each lot from wherever it is (amends D-ASM-62)
 Found on TEST on December 7, 2026 (AB-00032): machined lots are added to Receiving, where Skybolt keeps stock, but Fishbowl sourced the work order's pick lines from Stock, so the automatic post refused and Matt moved the lots by hand. From bridge 1.15 the post finishes a line on the recorded lot from whatever location of the MO's location group the lot is in, by re-pointing the line in the pick save (the line's Location and its Tag's Location set to the lot's location). A lot in another location group, not on hand, or split over tags still refuses with the reason. Probe: `Docs/probes/2026-12-08_sandbox_pick_location_probe_results.md`. (Matt/Claude/CC, 2026-12-08)
+
+### D-ASM-70 — Partial builds: a work order is built as its components clear (amends D-ASM-65, D-ASM-68)
+**Date:** 2026-12-08 · **Decided by:** Matt Bowers · **Sprint:** S17 D4c
+**Context:** On TEST, 50 of 150 studs and cups on WO-2612-0003 cleared post-manufacturing and reached Fishbowl, but no assembly job appeared. The queue waited for every component job to finish and allowed one build per work order. "Coming from production" listed 66 work orders, including parts that are not assemblies and work orders only scheduled.
+**Decision (Matt):** "If there are pieces to be assembled, the job should appear in the requests section to get started as a partial." Coming from production lists only work orders with a component currently on a machine or in finishing, and only assembly products.
+**Rules:**
+- A component's cleared quantity is the sum of its approved finishing batches. Once the job itself is cleared, it is the job's effective quantity. It is 0 while an outside step is still pending.
+- The queue offers the most the cleared components can make, minus what earlier builds of the work order used, and never more than the order still needs.
+- A work order can have several builds; the unique index `assembly_builds_woa_once` is dropped. Asking for more than is available is refused with "Build between 1 and N now: that is what the cleared components can make".
+- Each release fills the customer order line by its good count and leaves the work order open. The work order goes to TCO only on the last release: every component job cleared, no other build open, nothing left to build.
+- The assembly flow applies only to parts whose part type is assembly. This closes a gap where a single-part finished-good work order could have been routed to assembly instead of TCO; none had been.
+**Tested (TEST, rolled back):** partial build of 50 released with 47 good filled the order to 47 and left the jobs running. After 50 more were approved, the queue offered 50 more. The final release filled the order to 97 and sent the work order to TCO. Matt then ran WO-2612-0003 end to end on TEST: builds AB-00036 (50), AB-00038 (90) and AB-00039 (10), with two-person crews, all posted to the sandbox and the order shipped from Receiving.
+**Migration:** `Docs/migrations/2026-12-08_S17_D4c_partial_builds.sql` — TEST Dec 8 (Claude); PROD with the S17 cutover. Screens: D-ASM-71.
+
+### D-ASM-71 — Partial tag, build quantity, sales order lines on work-order post cards, kiosks that say when they can't reach SkyNet (S17 D4d)
+**Date:** 2026-12-08 · **Decided by:** Matt Bowers · **Sprint:** S17 D4d
+- **Assembly queue:** a partial work order's row says "Partial — components still in production". Its tooltip lists each component's cleared quantity. The quantity note adds "N built" after earlier builds.
+- **Create build** on a production row opens a dialog. The quantity starts at what the cleared components can make now, can be lowered, and is checked again by `assembly_build_create_for_wo(p_woa_id, p_quantity)`. The server's refusal shows in the dialog.
+- **Post cards:** `v_assembly_post_cards.so_lines` falls back to the work order's active customer order allocations, matched to the Fishbowl sales order line through `fb_sales_order_lines.customer_order_line_id`, so a work-order build shows "20310 #1" instead of "—". Migration `Docs/migrations/2026-12-08_S17_D4d_post_card_so_lines.sql` — TEST Dec 8 (Claude); PROD with the cutover.
+- **Kiosks:** found Dec 8 when an assembly tablet with a wrong clock failed every PIN with "No active machine available". None of its requests reached TEST, because the secure connection failed. The Assembly, Finishing, Material, Traveler and Kit kiosks now read the error on the pre-login machine lookup. `kioskAuthLockedMessage` treats a `FunctionsFetchError` the same way, which covers the machine kiosk too. In both cases the kiosk shows "Can't reach SkyNet. Check the tablet's Wi-Fi, and that its date and time are set automatically." "No active machine available" now appears only when the read succeeds and finds no machine.
+- **Sign-offs:** Roger approved on Dec 8 that every assembly check takes two PINs from two different people (D-ASM-67), so it can go to PROD with the cutover.
+
+### D-ASM-72 — The Assembly Board is a Mainframe card; Unassigned and Active Jobs come off (S17 D4e)
+**Date:** 2026-12-08 · **Decided by:** Matt Bowers · **Sprint:** S17 D4e
+- **Stats bar:** the Mainframe's Unassigned and Active Jobs cards and views are removed. The Schedule's Job Pool lists the same unassigned jobs, and the Machine Lineup shows the active ones. The cards run in process order: Machine Lineup, Pending Compliance, Outsourced, Assembly, TCO Review.
+- **Edit Job dialog:** the Unassigned list's Edit Job dialog is removed with it. Cancelling a job and changing a not-yet-scheduled job's quantity stay in WO Lookup (D-JOB-14). Changing one job's priority after it is created is no longer offered; the work order's priority is still edited in Edit Work Order.
+- **Assembly card:** behind FEATURES.ASSEMBLY_BOARD, it opens the Assembly Board inside the Mainframe. Its number is the builds running now: status in_progress, someone clocked in. Paused builds are not counted (Matt).
+- **View only:** admin and assembly run the board. Every other Mainframe role sees it marked View only, with no action buttons (Matt). Post cards and clearance adds keep their own role checks. No database change was needed: the board's views and functions are open to authenticated users.
+- **Navigation:** the header's Assembly Board button and the stand-alone page are removed. /assembly-board opens the Mainframe on the Assembly card.
+- **Release:** rides with the S17 branch and reaches PROD only at the cutover (Matt).

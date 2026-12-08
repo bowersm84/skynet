@@ -2,7 +2,7 @@ import { useState, useEffect, useRef, useCallback } from 'react'
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom'
 import { supabase } from './lib/supabase'
 import { FEATURES } from './config'
-import { Calendar, LayoutDashboard, Database, Monitor, ChevronDown, KeyRound, LogOut, ShoppingCart, FileCheck, FileSpreadsheet, Inbox, Wrench } from 'lucide-react'
+import { Calendar, LayoutDashboard, Database, Monitor, ChevronDown, KeyRound, LogOut, ShoppingCart, FileCheck, FileSpreadsheet, Inbox } from 'lucide-react'
 import Login from './pages/Login'
 import SetPassword from './pages/SetPassword'
 import ForgotPassword from './pages/ForgotPassword'
@@ -20,7 +20,6 @@ import CustomerOrders from './pages/CustomerOrders'
 import OrderQueue from './pages/OrderQueue'
 import CertRepository from './pages/CertRepository'
 import Reports from './pages/Reports'
-import AssemblyBoard from './pages/AssemblyBoard'
 import AssemblyChecklists from './pages/AssemblyChecklists'
 import AssemblyKiosk from './pages/AssemblyKiosk'
 import AssemblyDisplay from './pages/dashboards/AssemblyDisplay'
@@ -49,9 +48,10 @@ const DASHBOARDS = [
 
 // Office pages that also open from a path of their own. S17 B (D-ASM-31): the assembly pages, only while
 // FEATURES.ASSEMBLY_BOARD is on. S17 B2 (D-ASM-33): /customer-orders keeps the page reachable once it is off the toolbar.
+// S17 D4e (D-ASM-72): the Assembly Board is a Mainframe view, so /assembly-board opens the Mainframe on it.
 const PAGE_PATHS = {
   '/customer-orders': 'customer_orders',
-  ...(FEATURES.ASSEMBLY_BOARD ? { '/assembly-board': 'assembly_board', '/assembly-checklists': 'assembly_checklists' } : {}),
+  ...(FEATURES.ASSEMBLY_BOARD ? { '/assembly-board': 'mainframe', '/assembly-checklists': 'assembly_checklists' } : {}),
 }
 
 // Main authenticated app component
@@ -75,7 +75,10 @@ function MainApp() {
   // Cross-page navigation payload (e.g. deep-link into Mainframe's WO Lookup).
   // The destination page consumes it once, then clears it via
   // onNavPayloadConsumed so a later remount can't re-fire a stale deep link.
-  const [navPayload, setNavPayload] = useState(null)
+  const [navPayload, setNavPayload] = useState(() => (
+    // D-ASM-72: /assembly-board opens the Mainframe with the Assembly card selected.
+    FEATURES.ASSEMBLY_BOARD && window.location.pathname === '/assembly-board' ? { mainframeView: 'assembly_board' } : null
+  ))
   const handleNavigate = useCallback((page, payload = null) => {
     setCurrentPage(page)
     setNavPayload(payload)
@@ -237,8 +240,7 @@ function MainApp() {
   // FB1 (D-FB-13): Order Queue — Fishbowl SOs awaiting disposition. Read set is broad
   // (CS sees everything); acting is order_processor/admin, enforced inside the page and the RPCs.
   const canAccessOrderQueueFlag = canAccessOrderQueue(profile)
-  // S17 B (D-ASM-31): Jody's Assembly Board (admin / assembly) and Roger's checklist review (admin / compliance).
-  const canAccessAssemblyBoard = FEATURES.ASSEMBLY_BOARD && hasRole(profile, 'admin', 'assembly')
+  // S17 B (D-ASM-31): Roger's checklist review (admin / compliance). The Assembly Board is a Mainframe view (D-ASM-72).
   const canAccessAssemblyChecklists = FEATURES.ASSEMBLY_BOARD && hasRole(profile, 'admin', 'compliance')
 
   // Cert Repository — visible to ALL authenticated roles (read-only for most;
@@ -291,10 +293,10 @@ function MainApp() {
       (currentPage === 'armory' && !canAccessArmory) ||
       (currentPage === 'certs' && !canAccessCerts) ||
       (currentPage === 'reports' && !canAccessReports) ||
-      (currentPage === 'assembly_board' && !canAccessAssemblyBoard) ||
+      currentPage === 'assembly_board' || // D-ASM-72: a Mainframe view now, not a page
       (currentPage === 'assembly_checklists' && !canAccessAssemblyChecklists)
     if (blocked) setCurrentPage('mainframe')
-  }, [profile, currentPage, canAccessSchedule, canAccessCustomerOrders, canAccessOrderQueueFlag, canAccessArmory, canAccessCerts, canAccessReports, canAccessAssemblyBoard, canAccessAssemblyChecklists])
+  }, [profile, currentPage, canAccessSchedule, canAccessCustomerOrders, canAccessOrderQueueFlag, canAccessArmory, canAccessCerts, canAccessReports, canAccessAssemblyChecklists])
 
   // Roles that have a kiosk PIN — these users see Change PIN in the user dropdown
   // Roles kiosk-authenticate admits that sign in at the office too (D-ASM-39: primary or roles[]).
@@ -445,17 +447,6 @@ function MainApp() {
               >
                 <Inbox size={18} />
                 <span className="text-sm font-medium">Order Queue</span>
-              </button>
-            )}
-
-            {/* S17 B (D-ASM-31): Assembly Board (admin / assembly), FEATURES.ASSEMBLY_BOARD only. Checklists moved to an Armory tab (B2, D-ASM-33). */}
-            {currentPage === 'mainframe' && canAccessAssemblyBoard && (
-              <button
-                onClick={() => setCurrentPage('assembly_board')}
-                className="flex items-center gap-2 px-4 py-2 rounded transition-colors text-gray-400 hover:text-white hover:bg-gray-800"
-              >
-                <Wrench size={18} />
-                <span className="text-sm font-medium">Assembly Board</span>
               </button>
             )}
 
@@ -620,9 +611,6 @@ function MainApp() {
         )}
         {currentPage === 'reports' && canAccessReports && (
           <Reports profile={profile} />
-        )}
-        {currentPage === 'assembly_board' && canAccessAssemblyBoard && (
-          <AssemblyBoard profile={profile} />
         )}
         {currentPage === 'assembly_checklists' && canAccessAssemblyChecklists && (
           <AssemblyChecklists profile={profile} />

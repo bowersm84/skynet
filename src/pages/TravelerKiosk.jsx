@@ -12,7 +12,7 @@
 // Setup — the same write as the machine kiosk, via lib/jobSetup (D-TKIOSK-08).
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { supabase } from '../lib/supabase'
-import { kioskAuthLockedMessage, isKioskOnly, KIOSK_ONLY_MESSAGE } from '../lib/kioskAuth'
+import { kioskAuthLockedMessage, isKioskOnly, KIOSK_ONLY_MESSAGE, KIOSK_UNREACHABLE_MESSAGE } from '../lib/kioskAuth'
 import { FEATURES } from '../config'
 import PinPad from '../components/PinPad'
 import { getRunTarget, isPaperworkStale } from '../lib/jobMerge'
@@ -136,9 +136,10 @@ export default function TravelerKiosk() {
       // kiosk-authenticate needs an active, commissioned machine to mint the JWT
       // but binds nothing to it; any one works as an anchor (D-KSTC-09). The
       // machine the operator picks next is a display choice, not a session.
-      const { data: anchor } = await supabase
+      const { data: anchor, error: anchorErr } = await supabase
         .from('machines').select('id').eq('is_active', true).eq('is_commissioned', true)
         .order('display_order').limit(1)
+      if (anchorErr) { setAuthError(KIOSK_UNREACHABLE_MESSAGE); setPin(''); return } // D-ASM-71
       const anchorId = anchor?.[0]?.id
       if (!anchorId) { setAuthError('No active machine available'); setPin(''); return }
 

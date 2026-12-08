@@ -177,10 +177,18 @@ export default function ReleaseReviewDialog({ build, lotPrefix = '', canAct, onC
 
               {/* 5. Who built it */}
               <Section title="Who built it">
+                {/* S17 D4a (D-ASM-67): one line per person, in operator order — minutes, their count and what they said they did */}
                 {people.length === 0 ? <div className="text-xs text-gray-500">No sessions were recorded.</div> : (
-                  <div className="text-sm text-gray-300 flex flex-wrap gap-x-4 gap-y-1">
-                    {people.map((p) => <span key={p.name}>{p.name} <span className="font-mono text-gray-400">{Number(p.minutes || 0).toFixed(1)} min</span></span>)}
-                    <span className="text-gray-500">Total <span className="font-mono">{totalMinutes.toFixed(1)} min</span></span>
+                  <div className="text-sm text-gray-300 space-y-0.5">
+                    {people.map((p, i) => (
+                      <div key={`${p.operator_no ?? 'x'}-${p.name}-${i}`}>
+                        <span className="text-white">Operator {p.operator_no ?? '?'}</span> · {p.name}
+                        {' · '}<span className="font-mono text-gray-400">{Number(p.minutes || 0).toFixed(1)} min</span>
+                        {' · '}<span className="font-mono text-gray-400">{Number(p.qty_done || 0).toLocaleString()} done</span>
+                        {' · '}{p.notes ? <span className="text-gray-300">{p.notes}</span> : <span className="text-gray-600">nothing said</span>}
+                      </div>
+                    ))}
+                    <div className="text-gray-500">Total <span className="font-mono">{totalMinutes.toFixed(1)} min</span></div>
                   </div>
                 )}
               </Section>

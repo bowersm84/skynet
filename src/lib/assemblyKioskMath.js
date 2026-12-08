@@ -17,12 +17,63 @@ export function sortBuilds(builds) {
   })
 }
 
-// My builds = assigned to me; Open builds = assigned to nobody. Builds of other assemblers are not shown.
+// ── The crew (S17 D4a, D-ASM-67) ──
+// crew: the views' jsonb array, in operator order — { profile_id, operator_no, name, avatar_icon, avatar_color, on_now,
+// task_note (latest), minutes, qty_done }. No roles: people are Operator 1, 2, 3 … in the order they first joined.
+const crewOf = (crew) => (Array.isArray(crew) ? crew : [])
+
+// My entry in the crew, or null when I have never been on the build.
+export function crewEntry(crew, operatorId) {
+  return crewOf(crew).find((c) => c.profile_id && c.profile_id === operatorId) || null
+}
+
+// Those clocked in to the build now.
+export function crewOnNow(crew) {
+  return crewOf(crew).filter((c) => c.on_now === true)
+}
+
+// Those clocked in now other than me: when there are any, leaving keeps the build running ("Leave", not "Pause").
+export function othersOnNow(crew, operatorId) {
+  return crewOnNow(crew).filter((c) => c.profile_id !== operatorId)
+}
+
+// "Operator 2 · Shannon — pressing pins"; without a note, "Operator 2 · Shannon".
+export function operatorLabel(entry) {
+  if (!entry) return ''
+  const who = `Operator ${entry.operator_no ?? '?'} · ${entry.name || 'Unknown'}`
+  const note = String(entry.task_note || '').trim()
+  return note ? `${who} — ${note}` : who
+}
+
+// Quick picks for "What are you doing?": the distinct notes on this build, newest first, at most 6. The crew carries
+// each person's latest note but no time, so "newest" is read as: those on now first, then the rest; within each, the
+// person who joined last first.
+export function noteSuggestions(crew) {
+  const byRecency = [...crewOf(crew)].sort((a, b) => (Number(b.on_now === true) - Number(a.on_now === true))
+    || (Number(b.operator_no) || 0) - (Number(a.operator_no) || 0))
+  const seen = new Set()
+  const out = []
+  for (const c of byRecency) {
+    const note = String(c.task_note || '').trim()
+    const key = note.toLowerCase()
+    if (!note || seen.has(key)) continue
+    seen.add(key)
+    out.push(note)
+    if (out.length === 6) break
+  }
+  return out
+}
+
+// D-ASM-67: My builds = assigned to me, or I am in its crew (on now or not); Running now — join = someone else's build
+// with its lots pulled (running or paused); Open builds = not started and assigned to nobody. A build assigned to
+// someone else and not started is not shown.
 export function splitBoard(builds, operatorId) {
   const sorted = sortBuilds(builds)
+  const isMine = (b) => (b.assigned_to && b.assigned_to === operatorId) || !!crewEntry(b.crew, operatorId)
   return {
-    mine: sorted.filter((b) => b.assigned_to && b.assigned_to === operatorId),
-    open: sorted.filter((b) => !b.assigned_to),
+    mine: sorted.filter(isMine),
+    running: sorted.filter((b) => !isMine(b) && b.lots_pulled === true),
+    open: sorted.filter((b) => !isMine(b) && b.lots_pulled !== true && !b.assigned_to),
   }
 }
 
@@ -105,9 +156,10 @@ export function pendingSignoffs(steps) {
   return (steps || []).filter((s) => isSignStep(s) && !passed(s))
 }
 
-// Closeout asks for an inspector PIN only when the wave's inspect step takes one PIN and is not yet passed.
+// Closeout asks for the inspectors' PINs when the wave's inspect step takes PINs and is not yet passed. D-ASM-67: every
+// check is two PINs from two different people, so closeout collects two.
 export function inspectorStep(steps) {
-  return (steps || []).find((s) => s.type === 'inspect' && Number(s.pins) === 1 && !passed(s)) || null
+  return (steps || []).find((s) => s.type === 'inspect' && Number(s.pins) > 0 && !passed(s)) || null
 }
 
 // assembly_build_start raises "NEW_LOT_SET: …" when the lot combination is new and no second PIN was given.
@@ -201,10 +253,8 @@ export function pulledLotsByComponent(rows, components) {
   return groups.sort((a, b) => (order.get(a.part) ?? 1e9) - (order.get(b.part) ?? 1e9) || a.part.localeCompare(b.part))
 }
 
-// D-ASM-58: who may sign, in plain words. distinctFrom is the step's distinct_from (puller, crimper, assembler);
-// the server compares the first signer with the build's assembler whichever it is.
-export function signerRule(pins, distinctFrom) {
-  const two = Number(pins) >= 2
-  if (distinctFrom) return two ? 'Two different people · the first is not the assembler' : 'Checked by someone other than the assembler'
-  return two ? 'Two different people' : null
+// Who may sign, in plain words. D-ASM-67: every check is signed by two PINs from two different people; the "not the
+// assembler / crimper / puller" rules are gone.
+export function signerRule() {
+  return 'Two different people'
 }

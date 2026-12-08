@@ -10,6 +10,10 @@
 // Messages from the functions are written for people and shown as they are. PIN misses come back as results
 // ({ ok:false } / 'pin_rejected' / 'second_pin_rejected' / 'inspector_pin_rejected'), never as exceptions.
 // No admin controls, no release, nothing about Fishbowl.
+// S17 D4a (D-ASM-67), crew builds: several people on one build, Operator 1, 2, 3 … in the order they first joined; each
+// says what they are doing (free text) when they start, join or resume. The board lists builds others are running
+// under "Running now — join". Leaving a build others are on keeps it running; the last one out pauses it; the count
+// asked is the person's own for the session. Every check is two PINs from two different people.
 import { useState, useEffect, useLayoutEffect, useCallback, useRef } from 'react'
 import { supabase } from '../lib/supabase'
 import { FEATURES } from '../config'
@@ -20,15 +24,16 @@ import { kioskAuthLockedMessage } from '../lib/kioskAuth'
 import { BUILD_KIND_LABELS, STEP_TYPE_LABELS } from '../lib/assembly'
 import {
   listKioskBuilds, getKioskBuild, myOpenSession, listComponents, startBuild, clockIn, clockOut, signStep, closeoutBuild,
-  resolvePin, changeOwnPin, lotPrefixDisplay, listPulledLots, stepDistinctFrom,
+  resolvePin, changeOwnPin, lotPrefixDisplay, listPulledLots, setTaskNote, myReturnBuild,
 } from '../lib/assemblyKiosk'
 import {
   splitBoard, waveLabel, sortLots, togglePick, isPicked, coverage, lotsPayload, isSignStep, inspectorStep,
   isNewLotSet, newLotSetText, formatMinutes, isAssemblyOperator, appendKey, pulledLotsByComponent, signerRule,
+  crewEntry, crewOnNow, othersOnNow, operatorLabel, noteSuggestions,
 } from '../lib/assemblyKioskMath'
 import {
   Wrench, LogOut, ArrowLeft, Loader2, CheckCircle, XCircle, AlertTriangle, Pause, Play, RefreshCw,
-  Info, Tablet, Delete, ClipboardCheck,
+  Info, Tablet, Delete, ClipboardCheck, Users, UserPlus, Pencil, CornerUpLeft,
 } from 'lucide-react'
 
 const INACTIVITY_TIMEOUT = 2 * 60 * 1000 // D-ASM-39: 2 minutes, the Traveler Kiosk pattern
@@ -164,8 +169,8 @@ function PinEntry({ title, subtitle, error, busy, onSubmit, buttonLabel = 'Enter
 }
 
 // Collect one or two people's PINs, echoing each name before it is used. The PIN is resolved on the server
-// (assembly_pin_resolve); the same person twice is refused here; `exclude` refuses one person (the assembler,
-// where a check must be someone else) — for every signer, or only signer `exclude.at` when it is set.
+// (assembly_pin_resolve); the same person twice is refused here; `exclude` refuses one person (the starter, for the
+// second check of a new lot set) — for every signer, or only signer `exclude.at` when it is set.
 // onDone([{ pin, profile_id, full_name }]).
 function PeopleCheck({ titles, subtitle, initialError = null, exclude = null, run, onDone, onCancel }) {
   const [collected, setCollected] = useState([])
@@ -359,6 +364,120 @@ function BuildSummary({ build }) {
   )
 }
 
+// D-ASM-67: the crew as avatars with their operator numbers — those on now in full colour, the rest dimmed.
+function CrewAvatars({ crew, size = 40 }) {
+  const list = Array.isArray(crew) ? crew : []
+  if (!list.length) return null
+  return (
+    <span className="inline-flex items-center gap-3 flex-wrap">
+      {list.map((c) => (
+        <span key={c.profile_id} title={operatorLabel(c)} className={`relative inline-flex ${c.on_now ? '' : 'opacity-40 grayscale'}`}>
+          <Avatar icon={c.avatar_icon} color={c.avatar_color} name={c.name} size={size} />
+          <span className="absolute -bottom-1 -right-2 min-w-[1.4rem] h-[1.4rem] px-1 rounded-full bg-gray-900 border border-gray-500 text-white text-sm font-bold flex items-center justify-center">
+            {c.operator_no ?? '?'}
+          </span>
+        </span>
+      ))}
+    </span>
+  )
+}
+
+// The crew line on a board card: the avatars and who is on now.
+function CrewLine({ crew }) {
+  const list = Array.isArray(crew) ? crew : []
+  if (!list.length) return null
+  const on = crewOnNow(list)
+  return (
+    <div className="flex items-center gap-4 flex-wrap mt-3">
+      <CrewAvatars crew={list} size={36} />
+      <span className={`text-lg ${on.length ? 'text-green-300' : 'text-gray-500'}`}>
+        {on.length ? `On now: ${on.map((c) => c.name).join(' · ')}` : 'Nobody on now'}
+      </span>
+    </div>
+  )
+}
+
+// D-ASM-67: one row per operator — avatar, "Operator n", name, on now / off, what they are doing, minutes, their count.
+function CrewPanel({ crew, operatorId, canChange, onChange }) {
+  const list = Array.isArray(crew) ? crew : []
+  return (
+    <div className="bg-gray-800 rounded-2xl border border-gray-700 p-4 space-y-3">
+      <div className="flex items-center justify-between gap-3">
+        <h3 className="text-2xl text-white font-semibold flex items-center gap-2"><Users size={26} /> Crew</h3>
+        {canChange && (
+          <button type="button" onClick={onChange} className="px-4 py-3 rounded-xl bg-gray-700 hover:bg-gray-600 text-white text-lg flex items-center gap-2">
+            <Pencil size={20} /> Change what I&apos;m doing
+          </button>
+        )}
+      </div>
+      {list.length === 0 ? <p className="text-gray-500 text-lg">Nobody has worked on this build yet.</p> : (
+        <div className="divide-y divide-gray-700">
+          {list.map((c) => (
+            <div key={c.profile_id} className={`flex items-center gap-4 py-2 ${c.on_now ? '' : 'opacity-70'}`}>
+              <span className={c.on_now ? '' : 'opacity-50 grayscale'}><Avatar icon={c.avatar_icon} color={c.avatar_color} name={c.name} size={44} /></span>
+              <div className="min-w-0 flex-1">
+                <div className="text-white text-xl">
+                  <span className="font-bold">Operator {c.operator_no ?? '?'}</span> · {c.name || 'Unknown'}
+                  {c.profile_id === operatorId && <span className="text-gray-400"> (you)</span>}
+                </div>
+                <div className="text-gray-300 text-lg truncate">{c.task_note || <span className="text-gray-500">—</span>}</div>
+              </div>
+              <span className={`px-3 py-1 rounded-lg text-base font-semibold ${c.on_now ? 'bg-green-600 text-white' : 'bg-gray-700 text-gray-300'}`}>{c.on_now ? 'On now' : 'Off'}</span>
+              <span className="text-gray-300 text-lg w-28 text-right">{formatMinutes(c.minutes)}</span>
+              <span className="text-gray-300 text-lg w-24 text-right">{Number(c.qty_done || 0).toLocaleString()} done</span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
+// D-ASM-67: "What are you doing?" — free text with the tablet's own keyboard, quick picks from what others on this build
+// said, prefilled with my last note here. Continue needs at least 3 characters. The server's message (e.g. "Say what you
+// are doing on this build") is shown as it is.
+const NOTE_MIN = 3
+const NOTE_MAX = 200
+function TaskNoteScreen({ build, operator, heading, continueLabel = 'Continue', busy = false, error = null, onContinue, onCancel }) {
+  const [note, setNote] = useState(crewEntry(build.crew, operator.id)?.task_note || '')
+  const picks = noteSuggestions(build.crew)
+  const ok = note.trim().length >= NOTE_MIN
+  return (
+    <div className="w-full max-w-3xl bg-gray-800 rounded-2xl p-6 border border-gray-700 space-y-5">
+      <div>
+        <div className="text-gray-400 text-xl">{build.build_number} · <span className="font-mono">{build.part_number}</span></div>
+        <h2 className="text-3xl font-semibold text-white mt-1">{heading || 'What are you doing?'}</h2>
+      </div>
+      <input
+        type="text"
+        value={note}
+        onChange={(e) => setNote(e.target.value.slice(0, NOTE_MAX))}
+        onKeyDown={(e) => { if (e.key === 'Enter' && ok && !busy) onContinue(note.trim()) }}
+        placeholder="e.g. inserts, cap and clip, testing"
+        className="w-full px-5 py-5 rounded-xl bg-gray-900 border border-gray-600 text-white text-3xl focus:outline-none focus:border-skynet-accent"
+        autoFocus
+      />
+      {picks.length > 0 && (
+        <div className="flex flex-wrap gap-3">
+          {picks.map((p) => (
+            <button key={p} type="button" onClick={() => setNote(p)}
+              className={`px-4 py-3 rounded-xl text-xl border-2 ${note.trim().toLowerCase() === p.toLowerCase() ? 'border-green-400 bg-green-900/40 text-white' : 'border-gray-600 bg-gray-900 text-gray-200 hover:border-gray-400'}`}>
+              {p}
+            </button>
+          ))}
+        </div>
+      )}
+      <ErrorBox message={error} />
+      <div className="grid grid-cols-2 gap-4">
+        <BigButton tone="gray" onClick={onCancel} disabled={busy}>Cancel</BigButton>
+        <BigButton tone="green" onClick={() => onContinue(note.trim())} disabled={busy || !ok}>
+          {busy ? <Loader2 className="animate-spin" /> : <CheckCircle size={26} />} {continueLabel}
+        </BigButton>
+      </div>
+    </div>
+  )
+}
+
 // ── Screens ──────────────────────────────────────────────────────────────────
 
 function DeviceNameScreen({ initial, onSave, onCancel }) {
@@ -453,14 +572,28 @@ function BuildCard({ build, onOpen }) {
       {/* S17 D2b (D-ASM-63): the lead sent this build back from the release review */}
       {build.sent_back_at && <div className="mb-3 rounded-xl bg-amber-950/60 border border-amber-700 text-amber-100 text-xl font-semibold px-4 py-2">Sent back by the lead</div>}
       <BuildSummary build={build} />
+      {/* S17 D4a (D-ASM-67): who is on the build */}
+      <CrewLine crew={build.crew} />
     </button>
   )
 }
 
-function BoardScreen({ builds, operator, loading, error, onOpen, onRefresh }) {
-  const { mine, open } = splitBoard(builds, operator.id)
+// D-ASM-67: the build to go back to after leaving another (myReturnBuild), as one big button.
+function ReturnButton({ to, onOpen }) {
+  if (!to) return null
+  return (
+    <BigButton tone="green" onClick={() => onOpen(to)} className="w-full">
+      <CornerUpLeft size={28} /> Back to {to.build_number} · <span className="font-mono">{to.part_number}</span>
+    </BigButton>
+  )
+}
+
+function BoardScreen({ builds, operator, loading, error, notice, returnTo, onOpen, onRefresh }) {
+  const { mine, running, open } = splitBoard(builds, operator.id)
   return (
     <div className="w-full max-w-5xl space-y-8">
+      {notice && <div className="rounded-xl bg-green-900/40 border border-green-700 text-green-100 text-xl px-4 py-3">{notice}</div>}
+      <ReturnButton to={returnTo} onOpen={onOpen} />
       <ErrorBox message={error} />
       <section className="space-y-3">
         <div className="flex items-center justify-between">
@@ -470,8 +603,15 @@ function BoardScreen({ builds, operator, loading, error, onOpen, onRefresh }) {
           </button>
         </div>
         {mine.length === 0
-          ? <p className="text-gray-500 text-xl">Nothing assigned to you. Pick an open build below, or ask Jody.</p>
+          ? <p className="text-gray-500 text-xl">Nothing assigned to you. Join a running build or pick an open one below, or ask Jody.</p>
           : <div className="grid gap-4 lg:grid-cols-2">{mine.map((b) => <BuildCard key={b.id} build={b} onOpen={onOpen} />)}</div>}
+      </section>
+      {/* S17 D4a (D-ASM-67): builds others are running or have paused, to join */}
+      <section className="space-y-3">
+        <h2 className="text-3xl font-bold text-white flex items-center gap-3"><UserPlus size={30} /> Running now — join</h2>
+        {running.length === 0
+          ? <p className="text-gray-500 text-xl">Nobody else has a build going.</p>
+          : <div className="grid gap-4 lg:grid-cols-2">{running.map((b) => <BuildCard key={b.id} build={b} onOpen={onOpen} />)}</div>}
       </section>
       <section className="space-y-3">
         <h2 className="text-3xl font-bold text-white">Open builds</h2>
@@ -490,6 +630,9 @@ function StartScreen({ build, operator, run, onBack, onStarted }) {
   const [error, setError] = useState(null)
   const [busy, setBusy] = useState(false)
   const [secondCheck, setSecondCheck] = useState(null) // { text, error, attempt }
+  // D-ASM-67: what the starter is doing, asked after the lots are tapped; kept for a second-PIN retry of the start.
+  const [askNote, setAskNote] = useState(false)
+  const [note, setNote] = useState(null)
 
   useEffect(() => {
     let cancelled = false
@@ -499,11 +642,11 @@ function StartScreen({ build, operator, run, onBack, onStarted }) {
     return () => { cancelled = true }
   }, [build.id, build.wave_current])
 
-  const start = async (secondPin = null) => {
+  const start = async (secondPin = null, taskNote = note) => {
     setBusy(true)
     setError(null)
     try {
-      const r = await run(() => startBuild(build.id, lotsPayload(picks), secondPin))
+      const r = await run(() => startBuild(build.id, lotsPayload(picks), secondPin, taskNote))
       if (r?.started === false) {
         setSecondCheck((sc) => ({ text: sc?.text, error: r.message || 'PIN not recognized', attempt: (sc?.attempt || 0) + 1 }))
         return
@@ -539,6 +682,20 @@ function StartScreen({ build, operator, run, onBack, onStarted }) {
           />
         </div>
       </div>
+    )
+  }
+
+  if (askNote) {
+    return (
+      <TaskNoteScreen
+        build={build}
+        operator={operator}
+        heading="What are you doing on this build?"
+        continueLabel="Start"
+        busy={busy}
+        onCancel={() => setAskNote(false)}
+        onContinue={(n) => { setNote(n); setAskNote(false); start(null, n) }}
+      />
     )
   }
 
@@ -602,7 +759,7 @@ function StartScreen({ build, operator, run, onBack, onStarted }) {
       })}
       <ErrorBox message={error} />
       <div className="flex justify-end">
-        <BigButton tone="green" onClick={() => start(null)} disabled={busy || !anyPicked} className="min-w-64">
+        <BigButton tone="green" onClick={() => setAskNote(true)} disabled={busy || !anyPicked} className="min-w-64">
           {busy ? <Loader2 className="animate-spin" /> : <Play size={26} />} Start
         </BigButton>
       </div>
@@ -620,18 +777,11 @@ function SignFlow({ build, step, run, onDone, onCancel }) {
   const [fatal, setFatal] = useState(null)
   const [busy, setBusy] = useState(false)
   const unit = step.unit ? ` ${step.unit}` : ''
-  // D-ASM-58: a lot check (pull_check, "Component check") shows the pulled lots beside the pad for every signer,
-  // and a step that must not be signed by the assembler says so in words and refuses their PIN as first signer.
+  // D-ASM-58: a lot check (pull_check, "Component check") shows the pulled lots beside the pad for every signer.
+  // D-ASM-67: every check is signed by two PINs from two different people; the "not the assembler" rule is gone.
   const isLotCheck = step.type === 'pull_check'
-  const [distinctFrom, setDistinctFrom] = useState(null)
   const [pulled, setPulled] = useState(null)
   const [pulledError, setPulledError] = useState(null)
-  useEffect(() => {
-    let alive = true
-    // A failed read leaves the plain wording; the server still refuses the assembler as first signer.
-    stepDistinctFrom(step.step_id).then((v) => { if (alive) setDistinctFrom(v) }).catch(() => {})
-    return () => { alive = false }
-  }, [step.step_id])
   useEffect(() => {
     if (!isLotCheck) return undefined
     let alive = true
@@ -707,9 +857,7 @@ function SignFlow({ build, step, run, onDone, onCancel }) {
       />
     )
   }
-  const titles = Number(step.pins) >= 2
-    ? [`${step.label} — first signer`, `${step.label} — second signer`]
-    : [`${step.label} — sign-off`]
+  const titles = [`${step.label} — first signer`, `${step.label} — second signer`]
   const sample = step.sample ? `Sample: ${step.sample} pieces` : null
   const readingsLine = readings && readings.length ? `Readings: ${readings.join(', ')}${unit}` : null
   const pad = (
@@ -718,9 +866,8 @@ function SignFlow({ build, step, run, onDone, onCancel }) {
       <PeopleCheck
         key={peopleKey}
         titles={titles}
-        subtitle={[readingsLine, sample, signerRule(step.pins, distinctFrom)].filter(Boolean).join(' · ') || 'Enter your PIN'}
+        subtitle={[readingsLine, sample, signerRule()].filter(Boolean).join(' · ')}
         initialError={pinError}
-        exclude={distinctFrom && build.assigned_to ? { id: build.assigned_to, at: 0, message: 'The assembler cannot sign this check — someone else must' } : null}
         run={run}
         onDone={(people) => submit(people.map((p) => p.pin))}
         onCancel={onCancel}
@@ -736,16 +883,20 @@ function SignFlow({ build, step, run, onDone, onCancel }) {
   )
 }
 
-function PauseFlow({ build, run, onDone, onCancel }) {
+// D-ASM-67: Leave (others are still on the build, which keeps running) or Pause (the last one out pauses it). The count
+// is this person's own for this session, not the build's.
+function PauseFlow({ build, leaving = false, run, onDone, onCancel }) {
   const [count, setCount] = useState(null)
   const [error, setError] = useState(null)
   const [busy, setBusy] = useState(false)
+  const verb = leaving ? 'Leave' : 'Pause'
   const pause = async (reason) => {
     setBusy(true)
     setError(null)
     try {
       await run(() => clockOut(build.id, Number(count), reason))
-      onDone(`Paused at ${Number(count).toLocaleString()} done`)
+      const n = Number(count).toLocaleString()
+      onDone(leaving ? `You left ${build.build_number} — ${n} done by you.` : `You paused ${build.build_number} — ${n} done by you.`)
     } catch (err) {
       setError(messageOf(err))
     } finally {
@@ -753,18 +904,18 @@ function PauseFlow({ build, run, onDone, onCancel }) {
     }
   }
   if (count === null) {
-    return <NumPadScreen title="Pause" subtitle={`How many are done so far? (of ${Number(build.quantity).toLocaleString()})`} doneLabel="Next" onCancel={onCancel} onDone={setCount} />
+    return <NumPadScreen title="How many did you do?" subtitle={`${verb} ${build.build_number} — your own count for this session, not the whole build`} doneLabel="Next" onCancel={onCancel} onDone={setCount} />
   }
   return (
     <div className="w-full max-w-lg space-y-4">
-      <h2 className="text-3xl font-semibold text-white text-center">Why are you pausing?</h2>
-      <p className="text-gray-400 text-xl text-center">{Number(count).toLocaleString()} done</p>
+      <h2 className="text-3xl font-semibold text-white text-center">{leaving ? 'Why are you leaving?' : 'Why are you pausing?'}</h2>
+      <p className="text-gray-400 text-xl text-center">{Number(count).toLocaleString()} done by you</p>
       <ErrorBox message={error} />
       <div className="grid grid-cols-2 gap-4">
         {PAUSE_REASONS.map((r) => <BigButton key={r} tone="gray" onClick={() => pause(r)} disabled={busy}>{r}</BigButton>)}
       </div>
       <BigButton tone="amber" onClick={() => pause(null)} disabled={busy} className="w-full">
-        {busy ? <Loader2 className="animate-spin" /> : <Pause size={24} />} Pause without a reason
+        {busy ? <Loader2 className="animate-spin" /> : <Pause size={24} />} {verb} without a reason
       </BigButton>
       <button type="button" onClick={onCancel} className="w-full text-gray-400 hover:text-white text-lg py-3">Cancel</button>
     </div>
@@ -780,11 +931,12 @@ function CloseoutFlow({ build, run, onClosed, onCancel }) {
   const [busy, setBusy] = useState(false)
   const insp = inspectorStep(build.steps)
 
-  const submit = async (inspectorPin = null) => {
+  // D-ASM-67: an open inspect step is signed here by two inspectors, two different people.
+  const submit = async (inspectorPin = null, inspectorPin2 = null) => {
     setBusy(true)
     setError(null)
     try {
-      const r = await run(() => closeoutBuild(build.id, Number(good), Number(bad), inspectorPin))
+      const r = await run(() => closeoutBuild(build.id, Number(good), Number(bad), inspectorPin, inspectorPin2))
       if (r?.closed === false) {
         setInspector((s) => ({ attempt: (s?.attempt || 0) + 1, error: r.message || 'PIN not recognized' }))
         return
@@ -813,11 +965,11 @@ function CloseoutFlow({ build, run, onClosed, onCancel }) {
     return (
       <PeopleCheck
         key={inspector.attempt}
-        titles={[`Inspector — ${insp?.label || 'inspection'}`]}
-        subtitle={`${Number(good).toLocaleString()} good · ${Number(bad).toLocaleString()} bad`}
+        titles={[`First inspector — ${insp?.label || 'inspection'}`, `Second inspector — ${insp?.label || 'inspection'}`]}
+        subtitle={`${Number(good).toLocaleString()} good · ${Number(bad).toLocaleString()} bad · ${signerRule()}`}
         initialError={inspector.error}
         run={run}
-        onDone={(people) => submit(people[0].pin)}
+        onDone={(people) => submit(people[0].pin, people[1].pin)}
         onCancel={() => setInspector(null)}
       />
     )
@@ -838,7 +990,7 @@ function CloseoutFlow({ build, run, onClosed, onCancel }) {
         </button>
       </div>
       {total > Number(build.quantity) && <div className="text-amber-300 text-lg">Good + bad is more than the build quantity ({Number(build.quantity).toLocaleString()}).</div>}
-      {insp && <div className="text-gray-300 text-lg flex items-center gap-2"><Info size={20} /> An inspector signs “{insp.label}” with their PIN.</div>}
+      {insp && <div className="text-gray-300 text-lg flex items-center gap-2"><Info size={20} /> Two inspectors, two different people, sign “{insp.label}” with their PINs.</div>}
       <ErrorBox message={error} />
       <div className="grid grid-cols-2 gap-4">
         <BigButton tone="gray" onClick={onCancel}>Cancel</BigButton>
@@ -877,12 +1029,19 @@ function StepRow({ step, onSign }) {
   )
 }
 
-function WorkScreen({ build, operator, run, reload, onBack, onClosed }) {
+// D-ASM-67: the main button is Join when I am not in the crew, Resume when I am but not on now, and — while I am on —
+// Leave when others are on now (the build keeps running) or Pause when I am the last one. Join and Resume ask what I am
+// doing first; leaving goes back to the board (onLeft).
+function WorkScreen({ build, operator, run, reload, onBack, onClosed, onLeft }) {
   const [mine, setMine] = useState(undefined)
-  const [mode, setMode] = useState(null) // null | { type: 'sign', step } | { type: 'pause' } | { type: 'closeout' }
+  // null | { type: 'sign', step } | { type: 'pause', leaving } | { type: 'closeout' } | { type: 'note', purpose: 'join' | 'resume' | 'change' }
+  const [mode, setMode] = useState(null)
   const [error, setError] = useState(null)
+  const [noteError, setNoteError] = useState(null)
   const [notice, setNotice] = useState(null)
   const [busy, setBusy] = useState(false)
+  const me = crewEntry(build.crew, operator.id)
+  const others = othersOnNow(build.crew, operator.id)
 
   const refreshMine = useCallback(async () => {
     try { setMine(await myOpenSession(build.id, operator.id)) } catch { setMine(null) }
@@ -896,24 +1055,53 @@ function WorkScreen({ build, operator, run, reload, onBack, onClosed }) {
     await refreshMine()
   }
 
-  const resume = async () => {
+  // Join or Resume with what I am doing. The server's refusal is shown on the note screen.
+  const clockInWith = async (note, joining) => {
     setBusy(true)
-    setError(null)
+    setNoteError(null)
     try {
-      await run(() => clockIn(build.id))
-      await back('Resumed')
+      await run(() => clockIn(build.id, note))
+      await back(joining ? `You joined ${build.build_number}.` : 'Resumed')
     } catch (err) {
-      setError(messageOf(err))
+      setNoteError(messageOf(err))
     } finally {
       setBusy(false)
     }
   }
+  const changeNote = async (note) => {
+    setBusy(true)
+    setNoteError(null)
+    try {
+      await run(() => setTaskNote(build.id, note))
+      await back('Saved what you are doing.')
+    } catch (err) {
+      setNoteError(messageOf(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+  const askNote = (purpose) => { setNoteError(null); setError(null); setMode({ type: 'note', purpose }) }
 
+  if (mode?.type === 'note') {
+    const { purpose } = mode
+    return (
+      <TaskNoteScreen
+        build={build}
+        operator={operator}
+        heading={purpose === 'change' ? 'What are you doing now?' : 'What are you doing on this build?'}
+        continueLabel={purpose === 'change' ? 'Save' : purpose === 'join' ? 'Join' : 'Resume'}
+        busy={busy}
+        error={noteError}
+        onCancel={() => { setMode(null); setNoteError(null) }}
+        onContinue={(n) => (purpose === 'change' ? changeNote(n) : clockInWith(n, purpose === 'join'))}
+      />
+    )
+  }
   if (mode?.type === 'sign') {
     return <SignFlow build={build} step={mode.step} run={run} onDone={back} onCancel={() => setMode(null)} />
   }
   if (mode?.type === 'pause') {
-    return <PauseFlow build={build} run={run} onDone={back} onCancel={() => setMode(null)} />
+    return <PauseFlow build={build} leaving={mode.leaving} run={run} onDone={onLeft} onCancel={() => setMode(null)} />
   }
   if (mode?.type === 'closeout') {
     return <CloseoutFlow build={build} run={run} onClosed={onClosed} onCancel={() => setMode(null)} />
@@ -936,10 +1124,16 @@ function WorkScreen({ build, operator, run, reload, onBack, onClosed }) {
         {mine === undefined
           ? <BigButton tone="gray" disabled><Loader2 className="animate-spin" /></BigButton>
           : running
-            ? <BigButton tone="amber" onClick={() => setMode({ type: 'pause' })}><Pause size={26} /> Pause</BigButton>
-            : <BigButton tone="green" onClick={resume} disabled={busy}>{busy ? <Loader2 className="animate-spin" /> : <Play size={26} />} Resume</BigButton>}
+            ? (others.length > 0
+              ? <BigButton tone="amber" onClick={() => setMode({ type: 'pause', leaving: true })}><LogOut size={26} /> Leave</BigButton>
+              : <BigButton tone="amber" onClick={() => setMode({ type: 'pause', leaving: false })}><Pause size={26} /> Pause</BigButton>)
+            : me
+              ? <BigButton tone="green" onClick={() => askNote('resume')} disabled={busy}><Play size={26} /> Resume</BigButton>
+              : <BigButton tone="green" onClick={() => askNote('join')} disabled={busy}><UserPlus size={26} /> Join</BigButton>}
         <BigButton onClick={() => setMode({ type: 'closeout' })}><ClipboardCheck size={26} /> Closeout</BigButton>
       </div>
+      {/* S17 D4a (D-ASM-67): who is on this build and what they are doing */}
+      <CrewPanel crew={build.crew} operatorId={operator.id} canChange={running} onChange={() => askNote('change')} />
       <div className="space-y-3">
         <h3 className="text-2xl text-white font-semibold">Checklist</h3>
         {(build.steps || []).length === 0 && (
@@ -953,7 +1147,7 @@ function WorkScreen({ build, operator, run, reload, onBack, onClosed }) {
   )
 }
 
-function DoneScreen({ done, lotPrefix, onBack }) {
+function DoneScreen({ done, lotPrefix, returnTo, onReturn, onBack }) {
   const { result, build, counts } = done
   const waveOne = result?.closed_wave === 1
   return (
@@ -977,7 +1171,9 @@ function DoneScreen({ done, lotPrefix, onBack }) {
         <span className="text-red-300">{Number(result?.bad ?? counts.bad).toLocaleString()} bad</span>
         {result?.minutes != null && <span className="text-gray-300">{formatMinutes(result.minutes)}</span>}
       </div>
-      <BigButton onClick={onBack} className="w-full">Back to my builds</BigButton>
+      {/* S17 D4a (D-ASM-67): the build this person was moved off when they joined this one */}
+      <ReturnButton to={returnTo} onOpen={onReturn} />
+      <BigButton tone={returnTo ? 'gray' : 'primary'} onClick={onBack} className="w-full">Back to my builds</BigButton>
     </div>
   )
 }
@@ -999,6 +1195,8 @@ function AssemblyKioskApp() {
   const [detail, setDetail] = useState(null) // the open build with its checklist, or null once it has left the list
   const [detailState, setDetailState] = useState({ loading: false, error: null })
   const [done, setDone] = useState(null)
+  const [returnTo, setReturnTo] = useState(null)       // D-ASM-67: { id, build_number, part_number } to go back to
+  const [boardNotice, setBoardNotice] = useState(null) // D-ASM-67: "You left AB-… — n done by you."
   const [lotPrefix, setLotPrefix] = useState('')
   const [inFlight, setInFlight] = useState(0)
   const [lastActivity, setLastActivity] = useState(Date.now())
@@ -1025,6 +1223,8 @@ function AssemblyKioskApp() {
     setBuildId(null)
     setDetail(null)
     setDone(null)
+    setReturnTo(null)
+    setBoardNotice(null)
     setScreen('board')
   }, [])
 
@@ -1132,9 +1332,15 @@ function AssemblyKioskApp() {
     await Promise.all([buildId ? loadDetail(buildId) : null, loadBuilds()])
   }, [buildId, loadDetail, loadBuilds])
 
-  const openBuild = (b) => { setBuildId(b.id); setDetail(null); setScreen('build'); loadDetail(b.id) }
+  const openBuild = (b) => { setReturnTo(null); setBoardNotice(null); setBuildId(b.id); setDetail(null); setScreen('build'); loadDetail(b.id) }
   const toBoard = () => { setBuildId(null); setDetail(null); setScreen('board'); loadBuilds() }
   const build = detail && detail.id === buildId ? detail : null
+  // D-ASM-67: after leaving or closing out a build, the one this person was moved off when they joined it (if any).
+  // A failed read only loses the shortcut.
+  const findReturn = useCallback(async (leftBuildId) => {
+    if (!operator) return
+    try { setReturnTo(await run(() => myReturnBuild(operator.id, leftBuildId))) } catch { setReturnTo(null) }
+  }, [operator, run])
 
   // ── Before sign-in ──
   if (!deviceName || renaming) {
@@ -1213,7 +1419,7 @@ function AssemblyKioskApp() {
       />
     )
   } else if (screen === 'done' && done) {
-    body = <DoneScreen done={done} lotPrefix={lotPrefix} onBack={() => { setDone(null); toBoard() }} />
+    body = <DoneScreen done={done} lotPrefix={lotPrefix} returnTo={returnTo} onReturn={(b) => { setDone(null); openBuild(b) }} onBack={() => { setDone(null); toBoard() }} />
   } else if (screen === 'build') {
     body = !build ? (
       <div className="w-full max-w-lg space-y-4 text-center">
@@ -1232,13 +1438,17 @@ function AssemblyKioskApp() {
         run={run}
         reload={reloadBuild}
         onBack={toBoard}
-        onClosed={(result, counts) => { setDone({ result, build, counts }); setScreen('done'); loadBuilds() }}
+        onClosed={(result, counts) => { setDone({ result, build, counts }); setScreen('done'); loadBuilds(); findReturn(build.id) }}
+        onLeft={(message) => { const left = build.id; setBoardNotice(message || null); toBoard(); findReturn(left) }}
       />
     ) : (
       <StartScreen key={build.id} build={build} operator={operator} run={run} onBack={toBoard} onStarted={reloadBuild} />
     )
   } else {
-    body = <BoardScreen builds={builds} operator={operator} loading={loadingBuilds} error={buildsError} onOpen={openBuild} onRefresh={loadBuilds} />
+    body = (
+      <BoardScreen builds={builds} operator={operator} loading={loadingBuilds} error={buildsError}
+        notice={boardNotice} returnTo={returnTo} onOpen={openBuild} onRefresh={loadBuilds} />
+    )
   }
 
   const setupScreen = screen === 'choose_pin'

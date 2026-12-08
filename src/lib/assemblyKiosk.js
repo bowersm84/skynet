@@ -14,11 +14,12 @@ const rpc = async (name, args = {}) => {
   return data
 }
 
-// The board's columns: no checklist (steps), which only the build being worked needs.
+// The board's columns: no checklist (steps), which only the build being worked needs. S17 D4a (D-ASM-67): crew — the
+// people on the build in operator order, each with on_now, task_note, minutes and qty_done.
 const BOARD_COLUMNS = [
   'id', 'build_number', 'part_number', 'part_description', 'quantity', 'build_kind', 'status', 'priority',
   'wave_count', 'wave_current', 'assigned_to', 'assigned_name', 'assigned_avatar_icon', 'assigned_avatar_color',
-  'earliest_due', 'lots_pulled', 'open_sessions', 'minutes_total', 'program_id',
+  'earliest_due', 'lots_pulled', 'open_sessions', 'minutes_total', 'program_id', 'crew',
 ].join(', ')
 
 // S17 D2b (D-ASM-63): the lead's send-back (sent_back_reason, sent_back_at) is not in v_assembly_kiosk_builds. It is
@@ -72,18 +73,38 @@ export async function listPulledLots(buildId, wave) {
   return (data || []).map((r) => ({ part: r.component_part_number, lot: r.lot_number, qty: r.qty }))
 }
 
-// D-ASM-58: a step's distinct_from (who may not sign it: puller, crimper, assembler), which the kiosk view's steps
-// do not carry. → the value, or null.
-export async function stepDistinctFrom(stepId) {
-  const { data, error } = await supabase.from('assembly_checklist_steps').select('distinct_from').eq('id', stepId).maybeSingle()
+// D-ASM-67: the caller's build to go back to after leaving or closing out another — the latest build they were moved off
+// by joining another one ("switched build"), still open on the tablet, that they have not been back to since and are
+// not clocked into now. → { id, build_number, part_number } or null. excludeBuildId: the build just left.
+export async function myReturnBuild(profileId, excludeBuildId = null) {
+  const { data, error } = await supabase
+    .from('assembly_sessions').select('build_id, pause_reason, clock_out')
+    .eq('profile_id', profileId).not('clock_out', 'is', null)
+    .order('clock_out', { ascending: false }).limit(20)
   if (error) throw error
-  return data?.distinct_from ?? null
+  const latest = new Map() // build_id → that build's latest closed session of mine
+  for (const s of data || []) if (!latest.has(s.build_id)) latest.set(s.build_id, s)
+  const candidates = [...latest.values()].filter((s) => s.pause_reason === 'switched build' && s.build_id !== excludeBuildId)
+  for (const s of candidates) {
+    const { data: b, error: bErr } = await supabase.from('v_assembly_kiosk_builds')
+      .select('id, build_number, part_number').eq('id', s.build_id).maybeSingle()
+    if (bErr) throw bErr
+    if (!b) continue
+    if (await myOpenSession(b.id, profileId)) continue
+    return b
+  }
+  return null
 }
 
-export const startBuild = (buildId, lots, secondPin = null) =>
-  rpc('assembly_build_start', { p_build_id: buildId, p_lots: lots, p_second_pin: secondPin })
+// D-ASM-67: task_note is what the person says they are doing on the build (free text, at most 200 characters on the
+// server); required there once app_settings.assembly_task_note_required is on.
+export const startBuild = (buildId, lots, secondPin = null, taskNote = null) =>
+  rpc('assembly_build_start', { p_build_id: buildId, p_lots: lots, p_second_pin: secondPin, p_task_note: taskNote })
 
-export const clockIn = (buildId) => rpc('assembly_session_clock_in', { p_build_id: buildId })
+export const clockIn = (buildId, taskNote = null) => rpc('assembly_session_clock_in', { p_build_id: buildId, p_task_note: taskNote })
+
+// D-ASM-67: change what I am doing while clocked in.
+export const setTaskNote = (buildId, taskNote) => rpc('assembly_session_set_note', { p_build_id: buildId, p_task_note: taskNote })
 
 export const clockOut = (buildId, qtyDone, reason) =>
   rpc('assembly_session_clock_out', { p_build_id: buildId, p_qty_done: qtyDone, p_reason: reason || null })
@@ -97,8 +118,9 @@ export const signStep = (buildId, stepId, pins, readings) =>
     p_note: null,
   })
 
-export const closeoutBuild = (buildId, good, bad, inspectorPin = null) =>
-  rpc('assembly_build_closeout', { p_build_id: buildId, p_good: good, p_bad: bad, p_inspector_pin: inspectorPin })
+// D-ASM-67: an inspect step is signed by two inspectors, two different people.
+export const closeoutBuild = (buildId, good, bad, inspectorPin = null, inspectorPin2 = null) =>
+  rpc('assembly_build_closeout', { p_build_id: buildId, p_good: good, p_bad: bad, p_inspector_pin: inspectorPin, p_inspector_pin_2: inspectorPin2 })
 
 // { ok:true, profile_id, full_name } | { ok:false, reason, message, retry_after_seconds? }
 export const resolvePin = (pin) => rpc('assembly_pin_resolve', { p_pin: pin })

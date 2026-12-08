@@ -2,7 +2,7 @@ import { useState, useEffect, useCallback, useRef } from 'react'
 import { supabase } from '../../lib/supabase'
 import { FEATURES } from '../../config'
 import { Avatar } from '../../components/AvatarPicker'
-import { formatMinutes, waveLabel, tvColumns } from '../../lib/assemblyKioskMath'
+import { formatMinutes, waveLabel, tvColumns, crewOnNow, operatorLabel } from '../../lib/assemblyKioskMath'
 import { Droplets, Flame, Wind, AlertTriangle, Clock, Package, Play, CheckCircle } from 'lucide-react'
 
 const STAGE_CONFIG = {
@@ -375,8 +375,26 @@ function tvDate(value) {
   return Number.isNaN(d.getTime()) ? null : d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
 }
 
+// S17 D4a (D-ASM-67): on a running build, those on now — avatar with operator number — and "n on".
+function TvCrew({ crew }) {
+  const on = crewOnNow(crew)
+  if (!on.length) return null
+  return (
+    <span className="flex items-center gap-3 min-w-0">
+      {on.map((c) => (
+        <span key={c.profile_id} className="relative inline-flex shrink-0" title={operatorLabel(c)}>
+          <Avatar icon={c.avatar_icon} color={c.avatar_color} name={c.name} size={36} />
+          <span className="absolute -bottom-1 -right-2 min-w-[1.3rem] h-[1.3rem] px-1 rounded-full bg-gray-900 border border-gray-500 text-white text-sm font-bold flex items-center justify-center">{c.operator_no ?? '?'}</span>
+        </span>
+      ))}
+      <span className="text-gray-200 whitespace-nowrap">{on.length} on</span>
+    </span>
+  )
+}
+
 function TvCard({ row, minutes, lotPrefix, show }) {
   const wave = waveLabel(row)
+  const crewOn = show === 'running' && crewOnNow(row.crew).length > 0
   return (
     <div className="relative rounded-xl bg-gray-900 border border-gray-800 pl-5 pr-4 py-3 overflow-hidden">
       <span className={`absolute left-0 top-0 bottom-0 w-2 ${PRIORITY_BAR[row.priority] || PRIORITY_BAR.normal}`} />
@@ -390,9 +408,11 @@ function TvCard({ row, minutes, lotPrefix, show }) {
         {row.late && show !== 'late' && <span className="text-red-400 font-semibold">LATE</span>}
       </div>
       <div className="flex items-center gap-3 mt-2 text-xl">
-        {row.assigned_name
-          ? <><Avatar icon={row.avatar_icon} color={row.avatar_color} name={row.assigned_name} size={36} /><span className="text-gray-200 truncate">{row.assigned_name}</span></>
-          : <span className="text-gray-500">Unassigned</span>}
+        {crewOn
+          ? <TvCrew crew={row.crew} />
+          : row.assigned_name
+            ? <><Avatar icon={row.avatar_icon} color={row.avatar_color} name={row.assigned_name} size={36} /><span className="text-gray-200 truncate">{row.assigned_name}</span></>
+            : <span className="text-gray-500">Unassigned</span>}
         {show === 'running' && minutes != null && <span className="ml-auto text-green-300 font-mono">{formatMinutes(minutes)}</span>}
         {(show === 'late' || show === 'waiting') && tvDate(row.earliest_due) && (
           <span className={`ml-auto ${show === 'late' ? 'text-red-300' : 'text-gray-300'}`}>Due {tvDate(row.earliest_due)}</span>

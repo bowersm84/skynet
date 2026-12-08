@@ -6,7 +6,7 @@ import assert from 'node:assert/strict'
 import {
   sortBuilds, splitBoard, waveLabel, sortLots, togglePick, coverage, lotsPayload,
   pendingSignoffs, inspectorStep, isNewLotSet, newLotSetText, formatMinutes, isAssemblyOperator, appendKey,
-  tvColumns, pulledLotsByComponent, signerRule,
+  tvColumns, pulledLotsByComponent, signerRule, crewEntry, crewOnNow, othersOnNow, operatorLabel, noteSuggestions,
 } from './assemblyKioskMath.js'
 
 test('TV: every build in exactly one column; running wins over late; done only today', () => {
@@ -38,9 +38,59 @@ test('board: most urgent first, mine vs open, nobody else\'s', () => {
     { build_number: 'AB-5', priority: 'normal', earliest_due: '2026-11-15', assigned_to: 'me' },
   ]
   assert.deepEqual(sortBuilds(builds).map((b) => b.build_number), ['AB-2', 'AB-4', 'AB-5', 'AB-3', 'AB-1'])
-  const { mine, open } = splitBoard(builds, 'me')
+  const { mine, running, open } = splitBoard(builds, 'me')
   assert.deepEqual(mine.map((b) => b.build_number), ['AB-5', 'AB-3', 'AB-1'])
+  assert.deepEqual(running, [])
   assert.deepEqual(open.map((b) => b.build_number), ['AB-2'])
+})
+
+test('D-ASM-67 board: mine = assigned to me or in the crew; running = someone else\'s started build; open = not started, unassigned', () => {
+  const crewMe = [{ profile_id: 'other', operator_no: 1, on_now: true }, { profile_id: 'me', operator_no: 2, on_now: false }]
+  const builds = [
+    { build_number: 'AB-10', assigned_to: 'other', lots_pulled: true, crew: crewMe },              // I was on it → mine
+    { build_number: 'AB-11', assigned_to: 'other', lots_pulled: true, crew: [{ profile_id: 'other', on_now: true }] }, // running
+    { build_number: 'AB-12', assigned_to: 'other', lots_pulled: true, crew: [{ profile_id: 'other', on_now: false }] }, // paused: running list too
+    { build_number: 'AB-13', assigned_to: null, lots_pulled: false, crew: [] },                    // open
+    { build_number: 'AB-14', assigned_to: 'other', lots_pulled: false, crew: [] },                 // someone else's, not started: hidden
+    { build_number: 'AB-15', assigned_to: 'me', lots_pulled: false, crew: null },                  // assigned to me
+  ]
+  const { mine, running, open } = splitBoard(builds, 'me')
+  assert.deepEqual(mine.map((b) => b.build_number), ['AB-10', 'AB-15'])
+  assert.deepEqual(running.map((b) => b.build_number), ['AB-11', 'AB-12'])
+  assert.deepEqual(open.map((b) => b.build_number), ['AB-13'])
+})
+
+test('D-ASM-67 crew: my entry, who is on now, the others on now, the operator label', () => {
+  const crew = [
+    { profile_id: 'a', operator_no: 1, name: 'Ashley', on_now: true, task_note: 'inserts' },
+    { profile_id: 'me', operator_no: 2, name: 'Shannon', on_now: true, task_note: '  pressing pins ' },
+    { profile_id: 'c', operator_no: 3, name: 'Carl', on_now: false, task_note: null },
+  ]
+  assert.equal(crewEntry(crew, 'me').operator_no, 2)
+  assert.equal(crewEntry(crew, 'nobody'), null)
+  assert.equal(crewEntry(null, 'me'), null)
+  assert.deepEqual(crewOnNow(crew).map((c) => c.profile_id), ['a', 'me'])
+  assert.deepEqual(othersOnNow(crew, 'me').map((c) => c.profile_id), ['a'])
+  assert.deepEqual(othersOnNow(crew, 'a').map((c) => c.profile_id), ['me'])
+  assert.deepEqual(othersOnNow([{ profile_id: 'me', on_now: true }], 'me'), [])
+  assert.deepEqual(crewOnNow(undefined), [])
+  assert.equal(operatorLabel(crew[1]), 'Operator 2 · Shannon — pressing pins')
+  assert.equal(operatorLabel(crew[2]), 'Operator 3 · Carl')
+  assert.equal(operatorLabel(null), '')
+})
+
+test('D-ASM-67 note suggestions: distinct, those on now first, then the latest joiner first, at most 6', () => {
+  const crew = [
+    { profile_id: 'a', operator_no: 1, on_now: false, task_note: 'Inserts' },
+    { profile_id: 'b', operator_no: 2, on_now: true, task_note: 'cap and clip' },
+    { profile_id: 'c', operator_no: 3, on_now: false, task_note: 'test' },
+    { profile_id: 'd', operator_no: 4, on_now: true, task_note: 'inserts ' },
+    { profile_id: 'e', operator_no: 5, on_now: false, task_note: '' },
+  ]
+  assert.deepEqual(noteSuggestions(crew), ['inserts', 'cap and clip', 'test'])
+  const many = Array.from({ length: 9 }, (_, i) => ({ profile_id: `p${i}`, operator_no: i + 1, on_now: false, task_note: `step ${i + 1}` }))
+  assert.deepEqual(noteSuggestions(many), ['step 9', 'step 8', 'step 7', 'step 6', 'step 5', 'step 4'])
+  assert.deepEqual(noteSuggestions(null), [])
 })
 
 test('wave labels only for program builds', () => {
@@ -93,18 +143,20 @@ test('start payload: one entry per part and lot, tags of the same lot summed', (
   ])
 })
 
-test('sign-offs: release is Jody\'s; the inspector PIN at closeout only for a one-PIN inspect step not yet passed', () => {
+test('sign-offs: release is Jody\'s; the inspectors\' PINs at closeout for an inspect step taking PINs, not yet passed', () => {
   const steps = [
     { step_id: 'a', type: 'pull', pins: 0 },
     { step_id: 'b', type: 'pull_check', pins: 2, signed: true, result: 'pass' },
     { step_id: 'c', type: 'pressure_test', pins: 2, signed: true, result: 'fail' },
-    { step_id: 'd', type: 'inspect', pins: 1, signed: false },
+    { step_id: 'd', type: 'inspect', pins: 2, signed: false },
     { step_id: 'e', type: 'release', pins: 1, signed: false },
   ]
   assert.deepEqual(pendingSignoffs(steps).map((s) => s.step_id), ['c', 'd'])
   assert.equal(inspectorStep(steps).step_id, 'd')
-  assert.equal(inspectorStep([{ type: 'inspect', pins: 2, signed: false }]), null)
-  assert.equal(inspectorStep([{ type: 'inspect', pins: 1, signed: true, result: 'pass' }]), null)
+  assert.equal(inspectorStep([{ type: 'inspect', pins: 1, signed: false }]).type, 'inspect') // a 1 left over still asks
+  assert.equal(inspectorStep([{ type: 'inspect', pins: 0, signed: false }]), null)
+  assert.equal(inspectorStep([{ type: 'inspect', pins: 2, signed: true, result: 'pass' }]), null)
+  assert.equal(inspectorStep([{ type: 'inspect', pins: 2, signed: true, result: 'fail' }]).type, 'inspect')
 })
 
 test('NEW_LOT_SET is recognised and its sentence kept', () => {
@@ -151,9 +203,7 @@ test('D-ASM-58: pulled lots grouped by component in BOM order, lots merged and s
   assert.deepEqual(pulledLotsByComponent(null, components), [])
 })
 
-test('D-ASM-58: signer wording for one and two PINs, with and without a not-the-assembler rule', () => {
-  assert.equal(signerRule(1, 'puller'), 'Checked by someone other than the assembler')
-  assert.equal(signerRule(2, 'puller'), 'Two different people · the first is not the assembler')
-  assert.equal(signerRule(2, null), 'Two different people')
-  assert.equal(signerRule(1, null), null)
+test('D-ASM-67: every check is signed by two different people; no not-the-assembler wording', () => {
+  assert.equal(signerRule(), 'Two different people')
+  assert.equal(signerRule(1, 'puller'), 'Two different people')
 })

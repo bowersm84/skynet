@@ -209,8 +209,7 @@ export default function AssemblyChecklists({ profile, embedded = false }) {
                         <th className="px-3 py-2 text-left w-8">#</th>
                         <th className="px-3 py-2 text-left">Type</th>
                         <th className="px-3 py-2 text-left">Label</th>
-                        <th className="px-3 py-2 text-left" title="PINs required at this step (0–2)">PINs</th>
-                        <th className="px-3 py-2 text-left" title="The second PIN must be someone other than this person">Distinct from</th>
+                        <th className="px-3 py-2 text-left" title="None, or two PINs from two different people (D-ASM-67)">PINs</th>
                         <th className="px-3 py-2 text-left">Readings</th>
                         <th className="px-3 py-2 text-left">Threshold</th>
                         <th className="px-3 py-2 text-left">Sample</th>
@@ -259,11 +258,14 @@ function StepRow({ step: s, busy, onSave }) {
       <td className="px-3 py-2 text-gray-300 whitespace-nowrap">{STEP_TYPE_LABELS[s.step_type] || s.step_type}</td>
       <td className="px-3 py-2"><input value={label} onChange={(e) => setLabel(e.target.value)} className={`${field} w-full min-w-[180px]`} /></td>
       <td className="px-3 py-2">
+        {/* S17 D4a (D-ASM-67): a check is signed by nobody or by two different people; the server turns a 1 into 2.
+            A release step keeps its one PIN (the lead's review signs it), so that value stays shown there. */}
         <select value={pins} onChange={(e) => setPins(e.target.value)} className={field}>
-          {[0, 1, 2].map((n) => <option key={n} value={n}>{n}</option>)}
+          <option value="0">None</option>
+          {s.step_type === 'release' && <option value="1">One (lead&apos;s release)</option>}
+          <option value="2">Two people</option>
         </select>
       </td>
-      <td className="px-3 py-2 text-gray-400">{s.distinct_from || '—'}</td>
       <td className="px-3 py-2 text-gray-400 whitespace-nowrap">{s.readings_count ? `${s.readings_count}${s.reading_unit ? ` ${s.reading_unit}` : ''}` : '—'}</td>
       <td className="px-3 py-2"><input value={threshold} onChange={(e) => setThreshold(e.target.value)} inputMode="decimal" placeholder="—" className={`${field} w-20`} /></td>
       <td className="px-3 py-2"><input value={sample} onChange={(e) => setSample(e.target.value)} inputMode="numeric" placeholder="—" className={`${field} w-16`} /></td>
@@ -322,7 +324,7 @@ function PrintSheet({ family, steps, parts }) {
       </div>
       <table style={{ borderCollapse: 'collapse', width: '100%', marginBottom: 12 }}>
         <thead>
-          <tr>{['#', 'Step', 'Label', 'PINs', 'Distinct from', 'Readings', 'Threshold', 'Sample'].map((h) => <th key={h} style={{ ...cell, background: '#eee' }}>{h}</th>)}</tr>
+          <tr>{['#', 'Step', 'Label', 'PINs', 'Readings', 'Threshold', 'Sample'].map((h) => <th key={h} style={{ ...cell, background: '#eee' }}>{h}</th>)}</tr>
         </thead>
         <tbody>
           {steps.map((s) => (
@@ -331,7 +333,6 @@ function PrintSheet({ family, steps, parts }) {
               <td style={cell}>{STEP_TYPE_LABELS[s.step_type] || s.step_type}</td>
               <td style={cell}>{s.label}</td>
               <td style={cell}>{s.pins_required}</td>
-              <td style={cell}>{s.distinct_from || ''}</td>
               <td style={cell}>{s.readings_count ? `${s.readings_count}${s.reading_unit ? ` ${s.reading_unit}` : ''}` : ''}</td>
               <td style={cell}>{s.threshold_min ?? ''}</td>
               <td style={cell}>{s.sample_qty ?? ''}</td>

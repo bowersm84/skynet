@@ -17,6 +17,7 @@ import ReleaseReviewDialog from '../components/assembly/ReleaseReviewDialog'
 import ClearanceAdds from '../components/assembly/ClearanceAdds'
 import { releasedMessage } from '../lib/assemblyReviewMath'
 import { workOrderLine } from '../lib/assemblyClearanceMath'
+import { operatorLabel } from '../lib/assemblyKioskMath'
 
 // AssemblyBoard — S17 Batch B (D-ASM-04 / D-ASM-20 / D-ASM-31), revised in B2 (D-ASM-32). Jody's office board: Order
 // Queue lines dispositioned Assembly arrive as requests grouped by part; a build is created from them (or from
@@ -386,7 +387,18 @@ function BuildCard({ build: b, lotPrefix, busy, onAssign, onCancel, onRelease, o
         <span>{BUILD_STATUS_LABELS[b.status] || b.status}</span>
         {Number(b.minutes_total) > 0 && <span>· {Math.round(Number(b.minutes_total))} min</span>}
       </div>
-      {b.assigned_to && (
+      {/* S17 D4a (D-ASM-67): the crew in operator order — on now in full colour, the rest dimmed; else the assignee */}
+      {Array.isArray(b.crew) && b.crew.length > 0 ? (
+        <div className="flex items-center gap-2 flex-wrap pt-0.5">
+          {b.crew.map((c) => (
+            <span key={c.profile_id} title={operatorLabel(c)} className={`relative inline-flex ${c.on_now ? '' : 'opacity-40 grayscale'}`}>
+              <Avatar icon={c.avatar_icon} color={c.avatar_color} name={c.name} size={20} />
+              <span className="absolute -bottom-1 -right-1.5 min-w-[0.9rem] h-[0.9rem] px-0.5 rounded-full bg-gray-900 border border-gray-600 text-white text-[9px] leading-none font-bold flex items-center justify-center">{c.operator_no ?? '?'}</span>
+            </span>
+          ))}
+          {b.crew.some((c) => c.on_now) && <span className="text-green-400">{b.crew.filter((c) => c.on_now).length} on</span>}
+        </div>
+      ) : b.assigned_to && (
         <span className="inline-flex items-center gap-1.5 pl-0.5 pr-2 py-0.5 rounded-full text-gray-100 border"
           style={{ borderColor: b.assigned_avatar_color || DEFAULT_AVATAR_COLOR, backgroundColor: `${b.assigned_avatar_color || DEFAULT_AVATAR_COLOR}33` }}>
           <Avatar icon={b.assigned_avatar_icon} color={b.assigned_avatar_color} name={b.assigned_name} size={18} />

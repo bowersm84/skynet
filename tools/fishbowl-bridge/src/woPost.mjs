@@ -15,11 +15,17 @@
 // nothing. The handler works from the state it reads in Fishbowl and never repeats a step because it failed: a pick
 // already finished on the right lots is only fulfilled (resumed), an MO already fulfilled with the finished lot on
 // hand is reported as done (already). Anything Fishbowl answers that the probes did not see is MoUnexpected, which
-// stops MO and work-order writes on the bridge until it is restarted (push.mjs). One known gap is a refusal instead
-// (D-ASM-62): a lot in another location than the one Fishbowl sources the pick line from — refused before any write
-// when the line's source is already set, otherwise right after GetPickRq (the pick started, nothing else written). GET /api/picks/:id is never called:
+// stops MO and work-order writes on the bridge until it is restarted (push.mjs). GET /api/picks/:id is never called:
 // it can change the pick (D-ASM-59); picks are read by SQL and fetched for saving with GetPickRq only. Every SQL
 // statement is in queries.mjs.
+//
+// Bridge 1.15 (S17 D3b, D-ASM-69, amends D-ASM-62): each lot is picked from wherever it is in the MO's location group.
+// Machined lots are added to Receiving, where Skybolt keeps stock, but Fishbowl's pick start may source the line from
+// Stock (AB-00032). A line whose source location differs from the recorded lot's tag is re-pointed in the pick save:
+// the line's Location and its Tag's Location are both the tag's location (route 1 of the sandbox probe of December 8,
+// 2026: Docs/probes/2026-12-08_sandbox_pick_location_probe_results.md). A line whose source already holds the lot goes
+// back exactly as probe 1 proved. Still refused before any write: a lot not on hand in the group, on hand only in
+// another location group or only where Fishbowl does not pick from, or not on one tag that covers the line.
 import { q } from './queries.mjs'
 import { MoRefusal, MoUnexpected, MO_NUMBER_MAX, checkNumber, findMo, fenceExistingMo, moFenceRefusal, statusName, writer } from './mo.mjs'
 import { versionAtLeast } from './fbVersion.mjs'
@@ -47,17 +53,45 @@ const postedButDiffers = (moNum, what) => new MoUnexpected(
   `The post went through in Fishbowl (MO ${moNum} was fulfilled), but what Fishbowl shows afterwards differs: ${what}. ` +
   'Check the MO in Fishbowl before anything else; do not post this build again. MO and work-order writes are stopped on this bridge until it is restarted.')
 
-// D-ASM-62: the lot the tablet recorded is in another location than the one Fishbowl sources the pick line from.
-// Not a halt — a case the probes never covered, found by reading before the pick save — so the build is a hand post.
-// mismatches: [{ l: the line, tag: where the lot is, srcId / srcName: where Fishbowl sources the line }].
-function locationRefusal(mismatches, { started }) {
-  const where = (name, id) => `${name || 'location'} (location ${id})`
-  const what = mismatches.map(({ l, tag, srcId, srcName }) =>
-    `${l.part} lot ${l.lot} is in ${where(tag.locationName, tag.locationId)}, but Fishbowl ${started ? 'sourced' : 'sources'} the pick line from ${where(srcName, srcId)}`).join('; ')
-  return refuse(started
-    ? `${what}. The pick was started and nothing else was written; post this build by hand`
-    : `${what}. Nothing was written; post this build by hand`)
+// What still refuses about where a lot is (D-ASM-69; D-ASM-62's other-location refusal is retired): the recorded lot
+// is on hand only in another location group, or only in locations Fishbowl does not pick from. Raised in step 7,
+// before any write; a hand post, not a halt. tags: the lot's on-hand tags that show where it is.
+function locationRefusal(l, tags, { otherGroup }) {
+  const where = [...new Set(tags.map((t) => `${t.locationName || 'location'} (location ${t.locationId})`))].join(', ')
+  return refuse(otherGroup
+    ? `lot ${l.lot} of ${l.part} is not on hand in the MO's location group: it is in ${where}, in another location group. Nothing was written; post this build by hand`
+    : `lot ${l.lot} of ${l.part} covers the line only in ${where}, where Fishbowl does not pick from (inactive or not pickable). Nothing was written; post this build by hand`)
 }
+
+// The tag a line is finished on, from its candidates (on-hand tags of the lot in the MO's location group, in a location
+// Fishbowl picks from, each covering the line, lowest id first): one in the line's source location wins, so the pick
+// save is probe 1's body; otherwise the first, and the line is re-pointed to that tag's location (D-ASM-69). Before
+// the pick is started the source is not known (srcId null): the first candidate, and the choice is made again after
+// GetPickRq.
+function chooseTag(l, srcId, srcName, locations) {
+  const here = srcId === null ? null : l.candidates.find((t) => t.locationId === srcId)
+  l.tag = here || l.candidates[0]
+  l.repoint = srcId !== null && !here
+    ? { from: { id: srcId, name: srcName ?? null }, to: locations.get(l.tag.locationId) }
+    : null
+}
+
+// The legacy Location object of the tag's location, in the shape GetPickRq returns (the line's own Location is the
+// template, every field set from the location row and its own tag) — the route the December 8 probe proved.
+export function legacyLocation(template, loc) {
+  const out = {
+    ...(template && typeof template === 'object' ? template : {}),
+    LocationID: loc.id, TypeID: loc.typeId, Name: loc.name, Description: loc.description ?? '', CountedAsAvailable: loc.countedAsAvailable,
+    Default: true, Active: loc.active, Pickable: loc.pickable, Receivable: loc.receivable, LocationGroupID: loc.locationGroupId,
+    LocationGroupName: loc.locationGroupName, SortOrder: loc.sortOrder, TagID: loc.tagId, TagNumber: String(loc.tagNum),
+  }
+  if (!loc.isDefault) delete out.Default // GetPickRq leaves Default out of a location that is not its type's default
+  return out
+}
+
+// "· picked FLN-100267 from Receiving" for each re-pointed line ("· would pick …" in a dry run).
+const routeNote = (lines, verb = 'picked') => lines.filter((l) => l.repoint)
+  .map((l) => ` · ${verb} ${l.lot} from ${l.tag.locationName || `location ${l.tag.locationId}`}`).join('')
 
 const truthy = (v) => v === true || v === 1 || v === '1' || v === 'true'
 // A whole number from a payload value (a number, or a string of digits). Anything else -> null.
@@ -116,6 +150,24 @@ export function fenceAndVersion(p, cfg, fishbowlVersion) {
 // ── C. Read Fishbowl (SQL only) and plan ────────────────────────────────────────────────────────────────────
 async function finishedLotTags(fb, p) {
   return fb.query(q.woPostFinishedLotTags(p.partNumber, p.finishedLot))
+}
+
+// The locations the recorded lots sit in (D-ASM-69): Map id → the row and the location's own tag (the first, by id).
+async function locationsOf(fb, ids) {
+  const want = [...new Set(ids.map(Number).filter(Number.isFinite))]
+  const out = new Map()
+  if (!want.length) return out
+  for (const r of await fb.query(q.woPostLocations(want))) {
+    const id = Number(r.id)
+    if (out.has(id)) continue
+    out.set(id, {
+      id, typeId: Number(r.typeId), name: r.name ?? null, description: r.description ?? '', countedAsAvailable: truthy(r.countedAsAvailable),
+      isDefault: truthy(r.defaultFlag), active: truthy(r.activeFlag), pickable: truthy(r.pickable), receivable: truthy(r.receivable),
+      locationGroupId: Number(r.locationGroupId), locationGroupName: r.locationGroupName ?? null, sortOrder: Number(r.sortOrder),
+      tagId: r.locationTagId === null || r.locationTagId === undefined ? null : Number(r.locationTagId), tagNum: r.locationTagNum ?? null,
+    })
+  }
+  return out
 }
 
 export async function planPost(fb, p, cfg) {
@@ -191,36 +243,37 @@ export async function planPost(fb, p, cfg) {
   if (pick.statusId === FINISHED && lines.some((l) => l.statusId !== FINISHED)) throw refuse(`pick ${pick.num} is Finished but has lines that are not; post it by hand`)
   const toFinish = lines.filter((l) => l.statusId !== FINISHED)
 
-  // 7. A tag for each line still to finish: on hand, that part and lot, in the MO's location group, lowest tag id
-  //    first, the first whose available quantity covers the line. One tag per line; a line is never split.
-  //    Once Fishbowl has set the line's source location (the pick is started), the tag must be in that location: the
-  //    pick save sends the line's own Location with the tag, and probe 1 proved it only with the two the same. A lot
-  //    that is only in another location is a hand post (D-ASM-62): refused here, before any write. The handler never
-  //    changes a line's location to match the tag; that body is not proven.
-  const mismatches = []
+  // 7. A tag for each line still to finish (D-ASM-69, amends D-ASM-62): on hand, that part and lot, in the MO's
+  //    location group, in a location Fishbowl picks from (active and pickable), whose available quantity covers the
+  //    line; one tag per line, a line is never split. A tag in the line's source location wins; otherwise the lowest
+  //    tag id, and the pick save re-points the line to that tag's location (route 1, proven on the sandbox on
+  //    December 8, 2026). Before the start the source is not known: chooseTag runs again after GetPickRq on the same
+  //    candidates. Refused here, before any write: the lot not on hand in the group, only in another location group,
+  //    only where Fishbowl does not pick from, or no single tag that covers the line.
+  const avail = (t) => t.qty - t.qtyCommitted
   for (const l of toFinish) {
-    const tags = (await fb.query(q.woPostLotTags(l.part, l.lot)))
+    l.allTags = (await fb.query(q.woPostLotTags(l.part, l.lot)))
       .map((t) => ({ tagId: Number(t.tagId), tagNum: String(t.tagNum), qty: Number(t.qty), qtyCommitted: Number(t.qtyCommitted || 0),
         locationId: Number(t.locationId), locationName: t.locationName ?? null, locationGroupId: Number(t.locationGroupId) }))
-      .filter((t) => t.locationGroupId === locationGroupId)
       .sort((a, b) => a.tagId - b.tagId)
-    const avail = (t) => t.qty - t.qtyCommitted
-    const known = l.srcLocationId !== null
-    const tag = tags.find((t) => (!known || t.locationId === l.srcLocationId) && avail(t) >= l.qty)
-    if (!tag) {
-      const elsewhere = known ? tags.find((t) => t.locationId !== l.srcLocationId && avail(t) >= l.qty) : null
-      if (elsewhere) {
-        mismatches.push({ l, tag: elsewhere, srcId: l.srcLocationId, srcName: l.srcLocationName })
-        continue
-      }
-      const best = tags.reduce((m, t) => Math.max(m, avail(t)), 0)
-      throw refuse(tags.length === 0
-        ? `lot ${l.lot} of ${l.part} is not on hand in the MO's location group; the line needs ${l.qty}`
-        : `no single tag of ${l.part} lot ${l.lot} covers the line: the largest available is ${best}, the line needs ${l.qty}`)
-    }
-    l.tag = tag
   }
-  if (mismatches.length) throw locationRefusal(mismatches, { started: false })
+  const locations = await locationsOf(fb, toFinish.flatMap((l) => l.allTags.filter((t) => t.locationGroupId === locationGroupId).map((t) => t.locationId)))
+  const picksFrom = (t) => { const loc = locations.get(t.locationId); return Boolean(loc && loc.active && loc.pickable && loc.tagId !== null) }
+  for (const l of toFinish) {
+    const inGroup = l.allTags.filter((t) => t.locationGroupId === locationGroupId)
+    if (inGroup.length === 0) {
+      if (l.allTags.length) throw locationRefusal(l, l.allTags, { otherGroup: true })
+      throw refuse(`lot ${l.lot} of ${l.part} is not on hand in the MO's location group; the line needs ${l.qty}`)
+    }
+    l.candidates = inGroup.filter((t) => picksFrom(t) && avail(t) >= l.qty)
+    if (l.candidates.length === 0) {
+      const unpickable = inGroup.filter((t) => avail(t) >= l.qty)
+      if (unpickable.length) throw locationRefusal(l, unpickable, { otherGroup: false })
+      const best = inGroup.reduce((m, t) => Math.max(m, avail(t)), 0)
+      throw refuse(`no single tag of ${l.part} lot ${l.lot} covers the line: the largest available is ${best}, the line needs ${l.qty}`)
+    }
+    chooseTag(l, l.srcLocationId, l.srcLocationName, locations)
+  }
 
   // 8. Tracking: the finished good, and every component the pick save names, tracked by lot number only (as on
   //    the probe), so the bodies are the ones the probes proved.
@@ -243,7 +296,7 @@ export async function planPost(fb, p, cfg) {
   //     the same finished lot. Nothing refuses here; the lot's quantity at the destination is recorded, and the
   //     fulfill adds to it.
   return {
-    already: false, mo, locationGroupId, wo, fgWoItemId, pick, lines, toFinish,
+    already: false, mo, locationGroupId, wo, fgWoItemId, pick, lines, toFinish, locations,
     needStart: toFinish.length > 0 && pick.statusId === ENTERED,
     destination: { id: Number(dest.id), name: dest.name },
     finishedLotBefore: lotAt(lotOnHand, p.destId),
@@ -291,9 +344,9 @@ const legacyOk = (name) => (b) => {
 const asList = (v) => (v === undefined || v === null ? [] : [].concat(v))
 
 // The pick GetPickRq returned must be the one step C read, each line where step C left it. Anything else Fishbowl
-// answers here is MoUnexpected (the halt). A line Fishbowl sourced from another location than the lot's tag is only
-// known once the pick is started: that is a refusal (D-ASM-62), raised after every halt check has passed, with the
-// pick started and nothing else written.
+// answers here is MoUnexpected (the halt). Each line to finish now has its source location (the start set it), so its
+// tag is chosen again from the candidates step 7 kept: one in the source location, or the first and the line
+// re-pointed (D-ASM-69). Nothing refuses here.
 function checkLegacyPick(pick, plan) {
   if (!pick) throw unexpected(`GetPickRq returned no pick for ${plan.pick.num}`)
   if (Number(pick.PickID) !== plan.pick.id) throw unexpected(`GetPickRq returned pick ${pick.PickID}, not ${plan.pick.id}`)
@@ -302,7 +355,6 @@ function checkLegacyPick(pick, plan) {
   if (items.length !== want.size || items.some((it) => !want.has(Number(it.PickItemID)))) {
     throw unexpected(`GetPickRq returned pick lines ${items.map((it) => it.PickItemID).join(', ')}, not ${[...want.keys()].join(', ')}`)
   }
-  const mismatches = []
   for (const it of items) {
     const l = want.get(Number(it.PickItemID))
     if (it.Part?.Num !== l.part) throw unexpected(`GetPickRq line ${it.PickItemID} is ${it.Part?.Num}, not ${l.part}`)
@@ -315,22 +367,24 @@ function checkLegacyPick(pick, plan) {
     if (!pt || Array.isArray(pt) || Number(pt.PartTrackingID) !== LOT_TRACKING) {
       throw unexpected(`GetPickRq line ${it.PickItemID} (${l.part}) does not carry lot tracking alone`)
     }
-    if (Number(it.Location?.LocationID) !== l.tag.locationId) {
-      mismatches.push({ l, tag: l.tag, srcId: it.Location?.LocationID ?? '?', srcName: it.Location?.Name ?? null })
-    }
+    const srcId = whole(it.Location?.LocationID)
+    if (srcId === null) throw unexpected(`GetPickRq line ${it.PickItemID} (${l.part}) has no source location`)
+    chooseTag(l, srcId, it.Location?.Name ?? null, plan.locations)
   }
-  if (mismatches.length) throw locationRefusal(mismatches, { started: true })
   return items
 }
 
 // Probe 1's finish-pick (probe-sandbox-fulfill.mjs, the SavePickRq body): each line to finish gets Status 40, the
-// chosen lot's tag and the lot as tracking; every other line goes back unchanged.
+// chosen lot's tag and the lot as tracking; every other line goes back unchanged. D-ASM-69: a re-pointed line (its
+// tag is in another location than its source) gets the tag's location as its own Location and as the Tag's Location
+// (route 1 of the December 8 probe); any other line keeps the Location Fishbowl returned, as probe 1 sent it.
 export function pickToSave(pick, plan) {
   const out = JSON.parse(JSON.stringify(pick))
   const byId = new Map(plan.toFinish.map((l) => [l.pickItemId, l]))
   for (const it of asList(out.PickItems?.PickItem)) {
     const l = byId.get(Number(it.PickItemID))
     if (!l) continue
+    if (l.repoint) it.Location = legacyLocation(it.Location, l.repoint.to)
     const trackingItem = { PartTracking: it.Part?.PartTrackingList?.PartTracking, TrackingValue: l.lot }
     it.Status = FINISHED
     it.Tag = { TagID: l.tag.tagId, Num: String(l.tag.tagNum), PartNum: it.Part.Num, Location: it.Location, Quantity: l.tag.qty,
@@ -367,7 +421,11 @@ function wouldCalls(plan, p) {
   if (plan.toFinish.length > 0) {
     if (plan.needStart) would.push({ call: `POST /api/picks/${plan.pick.id}/start` })
     would.push({ call: `POST ${LEGACY}/GetPickRq`, body: { GetPickRq: { PickNum: plan.pick.num } } })
-    would.push({ call: `POST ${LEGACY}/SavePickRq`, lines: plan.toFinish.map((l) => ({ pickItemId: l.pickItemId, part: l.part, qty: l.qty, Status: FINISHED, lot: l.lot, tag_id: l.tag.tagId, tag_num: l.tag.tagNum, location_id: l.tag.locationId })) })
+    // D-ASM-69: where each lot is picked from. source_location_id is null before the start (the start sets it, and
+    // the tag is chosen again then); repoint says the line is re-pointed to the lot's location in the pick save.
+    would.push({ call: `POST ${LEGACY}/SavePickRq`, lines: plan.toFinish.map((l) => ({ pickItemId: l.pickItemId, part: l.part, qty: l.qty, Status: FINISHED, lot: l.lot,
+      tag_id: l.tag.tagId, tag_num: l.tag.tagNum, location_id: l.tag.locationId, location: l.tag.locationName,
+      source_location_id: l.srcLocationId, repoint: l.srcLocationId === null ? null : Boolean(l.repoint) })) })
   }
   would.push({ call: `GET /api/work-orders/${plan.wo.id}` })
   const note = lotNote(plan.finishedLotBefore, p, plan.destination)
@@ -384,7 +442,8 @@ function resultOf(plan, p, { writes, resumed = false, status = null, would = nul
     produced: p.produced, scrapped: p.scrapped, finished_lot: p.finishedLot,
     destination: plan.destination ?? { id: p.destId, name: null },
     lots: (plan.lines || []).map((l) => (l.tag
-      ? { part: l.part, lot: l.lot, tag_id: l.tag.tagId, tag_num: l.tag.tagNum, qty: l.qty }
+      ? { part: l.part, lot: l.lot, tag_id: l.tag.tagId, tag_num: l.tag.tagNum, qty: l.qty, location_id: l.tag.locationId, location: l.tag.locationName,
+        repointed: Boolean(l.repoint) }
       : { part: l.part, lot: l.lot, tag_id: l.srcTagId === null ? null : Number(l.srcTagId), tag_num: l.srcTagNum, qty: l.qty })),
     resumed, already: Boolean(plan.already), writes,
     ...(before !== undefined ? { finished_lot_before: before } : {}),
@@ -411,8 +470,25 @@ async function finishPick(fb, plan, write, log, cmdId) {
     const r = after.find((x) => Number(x.pickItemId) === l.pickItemId)
     return `${l.part} line ${l.pickItemId} is ${r ? lineStatusName(r.statusId) : 'gone'} on lot ${r?.lotNumber ?? 'none'} (expected Finished on ${l.lot})`
   })
+  // D-ASM-69: each line finished now left the recorded tag, from the tag's location — the line's source tag and
+  // location, and the inventory log's move off it (the probe's read-back). Ids and locations only: Fishbowl gives an
+  // emptied tag's number to the next new tag.
+  const moves = await fb.query(q.woPostPickMoves(plan.toFinish.map((l) => l.pickItemId)))
+  const where = (l) => `${l.tag.locationName || 'location'} (location ${l.tag.locationId})`
+  for (const l of plan.toFinish) {
+    const r = after.find((x) => Number(x.pickItemId) === l.pickItemId)
+    if (!r) continue
+    if (Number(r.srcTagId) !== l.tag.tagId || Number(r.srcLocationId) !== l.tag.locationId) {
+      off.push(`${l.part} line ${l.pickItemId} left tag ${r.srcTagId ?? 'none'} in location ${r.srcLocationId ?? 'none'}, not tag ${l.tag.tagId} in ${where(l)}`)
+    }
+    const rows = moves.filter((m) => Number(m.pickItemId) === l.pickItemId)
+    const moved = rows.reduce((s, m) => s + Number(m.changeQty || 0), 0)
+    if (rows.length === 0 || moved !== l.qty || rows.some((m) => Number(m.begLocationId) !== l.tag.locationId)) {
+      off.push(`the inventory log shows ${l.part} line ${l.pickItemId} moving ${moved} from location(s) ${[...new Set(rows.map((m) => m.begLocationId))].join(', ') || 'none'}, not ${l.qty} from ${where(l)}`)
+    }
+  }
   if (off.length) throw unexpected(`after SavePickRq, ${off.join('; ')}`)
-  log.info(`push #${cmdId} wo_post: pick ${plan.pick.num} finished on ${plan.lines.map((l) => `${l.part} ${l.lot}`).join(', ')}`)
+  log.info(`push #${cmdId} wo_post: pick ${plan.pick.num} finished on ${plan.lines.map((l) => `${l.part} ${l.lot}`).join(', ')}${routeNote(plan.toFinish)}`)
 }
 
 // Steps E5–E7: the work order's finished-good item, the fulfill, and the read-back.
@@ -445,6 +521,12 @@ async function fulfill(fb, plan, p, write, timeoutMs) {
     const used = items.filter((i) => Number(i.typeId) === 20 && i.partNum === l.part).reduce((s, i) => s + Number(i.qtyUsed || 0), 0)
     if (used !== l.qty) diffs.push(`${l.part} shows ${used} used, not the pick line's ${l.qty}`)
   }
+  // D-ASM-69: each component consumed from the recorded lot (the work order's raw-good tracking, as the probe read it).
+  const consumed = await fb.query(q.woPostConsumedLots(plan.wo.id))
+  for (const l of plan.lines) {
+    const lots = [...new Set(consumed.filter((c) => c.partNum === l.part).map((c) => c.lotNumber))]
+    if (lots.length !== 1 || lots[0] !== l.lot) diffs.push(`${l.part} was consumed from lot ${lots.join(', ') || 'none'}, not ${l.lot}`)
+  }
   // The lot must hold at least what was produced and at least what it held before. Not an exact before + produced
   // match: on live stock someone can pick from the lot in the same seconds, and a halt stops every MO write (D-ASM-64).
   const after = lotAt(await fb.query(q.woPostFinishedLotTags(p.partNumber, p.finishedLot)), p.destId)
@@ -466,7 +548,7 @@ async function runSteps(fb, cmd, { cfg, log, dryRun, fishbowlVersion }, { pickOn
   const resumed = plan.toFinish.length === 0
   if (dryRun) {
     const would = wouldCalls(plan, p)
-    log.info(`push #${cmd.id} wo_post: DRY RUN — would ${would.map((w) => w.call).join(', then ')}`)
+    log.info(`push #${cmd.id} wo_post: DRY RUN — would ${would.map((w) => w.call).join(', then ')}${routeNote(plan.toFinish, 'would pick')}`)
     return resultOf(plan, p, { writes: [], resumed, would, before: plan.finishedLotBefore })
   }
   const writes = []

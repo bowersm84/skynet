@@ -239,16 +239,18 @@ the reason. `src/woPost.mjs` then posts it the way probes 1 and 2 proved on the 
 1. Checks the payload, the fence and the Fishbowl version, then reads Fishbowl by SQL: the MO by id (Issued; the
    finished good and BOM the build's part), its one work order (not fulfilled, for the build quantity), its one pick
    (one line per part, the parts the build's lots name, only the statuses the probes saw), a tag for each line still
-   to finish (that part and lot, in the MO's location group, lowest tag id first, the first whose available quantity
-   covers the line — never split), lot-number tracking on every part, the destination, and the finished lot's
+   to finish (that part and lot, in the MO's location group, in a location Fishbowl picks from, whose available
+   quantity covers the line — never split; one in the line's source location first, else the lowest tag id),
+   lot-number tracking on every part, the destination, and the finished lot's
    on-hand quantity at the destination. The finished lot may already exist: SkyNet numbers it by its combination of
    component lots, so every build from the same lots carries the same lot, and the fulfill adds to it (D-ASM-64).
 2. Starts the pick while it is Entered, then `GetPickRq` and `SavePickRq` through `/api/legacy/external`, each line
-   Finished on its lot's tag; reads the lines back by SQL.
+   Finished on its lot's tag (re-pointed to the tag's location when Fishbowl sourced it elsewhere, below); reads the
+   lines and the inventory log's moves back by SQL.
 3. `GET /api/work-orders/:id` for the finished-good item, then `POST …/fulfill` with produced, scrapped, the finished
    lot and the destination (`fb_post_dest_location_id`, Receiving) — never `rawGoods`.
 4. Reads back by SQL: MO Fulfilled, the finished good's used and scrapped, each component used its pick line's
-   quantity, and the finished lot holds at least the good count and at least what it held just before the fulfill at
+   quantity from its recorded lot, and the finished lot holds at least the good count and at least what it held just before the fulfill at
    the destination (not an exact before + produced match: live stock can move in the same seconds). The result carries
    `finished_lot_before` and `finished_lot_after`. Then the MO mirror is re-read and the tags
    poll runs once, so SkyNet's read-back sees the post in the same cycle.
@@ -261,21 +263,32 @@ the command's `write_part_prefix` must equal it.
 
 **What refuses (nothing written).** Any payload, fence or version check; an MO that is not Issued; anything in
 Fishbowl that does not fit the build (work orders, picks, lines, a line finished on another lot, a status the probes
-never saw, no single tag covering a line, other tracking, an inactive destination). A finished lot already on hand
-is not a refusal: it is posted into (D-ASM-64); an MO already Fulfilled with the lot on hand is reported as done.
-**A lot in another location** than the one Fishbowl sources the pick line from is a refusal too (D-ASM-62): checked
-before any write when the line's source location is already set, otherwise right after `GetPickRq` — then the pick has
-been started and nothing else was written, which is fine for a hand post or a later retry. `SavePickRq` and the fulfill
-are never sent, and the handler never changes the line's location to match the tag. A refusal fails the command, sets
-no halt (the next command runs normally) and the card shows the reason, ending "post this build by hand" for the
-location case. Nothing retries by itself: a person retries (`assembly_build_post_retry`) or posts by hand. The handler
-works from the state it reads: a pick already finished on the right lots is only fulfilled (`resumed`), and an MO
-already fulfilled with the finished lot on hand is reported as done (`already`).
+never saw, other tracking, an inactive destination); a recorded lot that is not on hand in the MO's location group, is
+on hand only in another location group or only where Fishbowl does not pick from (inactive or not pickable), or is on
+no single tag that covers its line. A finished lot already on hand is not a refusal: it is posted into (D-ASM-64); an
+MO already Fulfilled with the lot on hand is reported as done. A refusal fails the command, sets no halt (the next
+command runs normally) and the card shows the reason, ending "post this build by hand" for the location cases.
+Nothing retries by itself: a person retries (`assembly_build_post_retry`) or posts by hand. The handler works from
+the state it reads: a pick already finished on the right lots is only fulfilled (`resumed`), and an MO already
+fulfilled with the finished lot on hand is reported as done (`already`).
 
-**What halts.** Anything Fishbowl answers that the probes did not see — a legacy status code other than 1000, a pick
-or line that is not the one read, a line in a status other than the expected one, a fulfill that reads back
-differently (its message says the post went through and must not be posted again) — stops MO and work-order writes on
-the bridge until it is restarted, as for the MO commands.
+**Where each lot is picked from (v1.15, S17 D3b, D-ASM-69; replaces D-ASM-62's refusal).** Machined lots and finished
+assemblies both land in **Receiving**, where Skybolt keeps stock, but Fishbowl's pick start can source a work order's
+line from Stock (AB-00032, December 7, 2026). The post picks each lot from wherever it is in the MO's location group:
+a tag in the line's source location is used when there is one, and the line goes back exactly as probe 1 sent it;
+otherwise the line is re-pointed in `SavePickRq` — its `Location` and its `Tag.Location` both set to the tag's
+location, with every field `GetPickRq` returns for a location — and finished on that tag. The sandbox probe of
+December 8, 2026 proved this route (`Docs/probes/2026-12-08_sandbox_pick_location_probe_results.md`). After the save
+the bridge checks that each line left the recorded tag from that tag's location (the pick line and the inventory log),
+and after the fulfill that each component was consumed from the recorded lot. The log line names each re-pointed
+line (`· picked FLN-100267 from Receiving`); a dry run on a started pick says `· would pick …`, and `would` lists each
+line's tag, location, source and `repoint`. The bridge never moves stock between locations to make a pick fit.
+
+**What halts.** Anything Fishbowl answers that the probes did not see — a legacy status code other than 1000
+(including Fishbowl refusing a re-pointed line), a pick or line that is not the one read, a line in a status other than
+the expected one, a line that left another tag or location than the one chosen, a fulfill that reads back differently
+or consumed another lot than the recorded one (its message says the post went through and must not be posted again) —
+stops MO and work-order writes on the bridge until it is restarted, as for the MO commands.
 
 **TEST.** The TEST bridge runs against the 26.11 sandbox only, from Matt's PC:
 `FB_SANDBOX_URL=http://<sandbox>:2456 node scripts/run-test-sandbox.mjs` (`--dry-run` writes nothing). It takes the
@@ -292,7 +305,7 @@ two servers number their records apart from 2026-11-24 on, and mixing them would
 **What is added, and when.** When Roger clears a machined lot (his finishing-batch approval, or for an outsourced job
 the last outside step back), SkyNet writes a row in `fb_clearance_adds` and queues an `inventory_add` command
 (migration `2026-12-07_S17_D3a_machined_orders.sql`, `_fb_clearance_try_queue`): the part, its finishing lot (FLN), his
-good count, Receiving (location 3), at the cost below. Nothing waits for TCO, and nothing waits for a cost. A row
+good count, Receiving (location 3, where Skybolt keeps stock), at the cost below. Nothing waits for TCO, and nothing waits for a cost. A row
 SkyNet cannot send (no lot, more than one lot, Fishbowl too old, switch off) is **held** with its reason; the Assembly
 Board's "Machined lots to Fishbowl" list shows it. Only parts inside the write fence are queued. Payload:
 `{ add_id, source, job_number, wo_number, part_number, lot, quantity, unit_cost, cost_source, location_id, note, min_version, attempt, write_part_prefix }`.

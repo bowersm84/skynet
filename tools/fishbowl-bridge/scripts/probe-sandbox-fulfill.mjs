@@ -22,6 +22,7 @@ import http from 'node:http'
 import { resolve, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Fishbowl } from '../src/fishbowl.mjs'
+import { costString } from '../src/inventoryAdd.mjs'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const LOG_DIR = resolve(ROOT, 'logs')
@@ -556,6 +557,188 @@ const steps = {
         FROM costlayer cl JOIN part p ON p.id = cl.partId WHERE cl.id > ${Number(before.layer)} OR (p.num LIKE 'SKYTEST-%' AND cl.dateLastModified >= DATE_SUB(NOW(), INTERVAL 3 MINUTE)) ORDER BY cl.id`)
       const tag = await s.q(`SELECT tag.id, tag.num, tag.qty, tag.locationId FROM tag JOIN trackingtext tt ON tt.tagId = tag.id AND tt.partTrackingId = 1 WHERE tt.info = 'SBX-B-0001'`)
       show({ before, calls: calls.map((c) => ({ call: c.call, part: c.part, status: c.status, response: c.status >= 300 ? c.response : (typeof c.response === 'object' ? JSON.stringify(c.response).slice(0, 300) : c.response) })), posts, invlog, layers, newTag: tag })
+    } finally { await s.close() }
+  },
+
+  // S17 D4 Part C (D-ASM-69): a component lot in Receiving while Fishbowl sources the work order's pick line from Stock
+  // (AB-00032, December 7). One phase per run, so every write is listed before it runs and nothing is retried:
+  //   setup    add 1 SKYTEST-STUD lot SBX-LOC-0001 to Receiving at its Fishbowl average (the D3a2 add body); create and
+  //            issue MO SBX-LOC-01 for 1 SKYTEST-STUD-ASSEMBLY (the D1 MO body); start its pick; where is STUD sourced?
+  //   route1   GetPickRq, then SavePickRq: the STUD line finished on SBX-LOC-0001's Receiving tag with the line's
+  //            Location and Tag.Location set to Receiving; the other lines as the handler finishes them today (the
+  //            lowest-id on-hand tag in the line's own location that covers it). Read back.
+  //   route2   only if route 1 was refused: move the 1 piece of SBX-LOC-0001 from Receiving to the STUD line's source
+  //            location (POST /api/parts/:id/inventory/move), then finish the STUD line as the handler does today.
+  //   fulfill  the D2a fulfill body: 1 produced, 0 scrapped, finished lot SBX-LOC-F1, destination Receiving. Read back.
+  //   read     read-only: the probe's MO, pick lines, the lot's tags and the inventory log since setup.
+  async 'wrong-location'(phase = 'read') {
+    const KEY = 'SBX-LOC-01'
+    const LOT = 'SBX-LOC-0001'
+    const FG_LOT = 'SBX-LOC-F1'
+    const STUD = 'SKYTEST-STUD'
+    const NOTE = 'SBX probe pick location (S17 D4) - sandbox only'
+    const LOCATION_TAG = 10 // tag.typeId of a location's own tag (Stock's is tag 1, Receiving's tag 3)
+    const PHASES = ['setup', 'route1', 'route2', 'fulfill', 'read']
+    if (!PHASES.includes(phase)) throw new Error(`wrong-location: the phase is one of ${PHASES.join(', ')}`)
+    const s = await openSandbox()
+    const lotTags = () => s.q(`SELECT tag.id, tag.num, tag.qty, tag.qtyCommitted, tag.typeId, tag.locationId, loc.name AS location FROM tag
+      JOIN part p ON p.id = tag.partId JOIN location loc ON loc.id = tag.locationId JOIN trackingtext tt ON tt.tagId = tag.id AND tt.partTrackingId = 1
+      WHERE p.num = ${sqlStr(STUD)} AND tt.info = ${sqlStr(LOT)} ORDER BY tag.id`)
+    const invlogSince = (id) => s.q(`SELECT il.id, ilt.name AS type, p.num AS partNum, il.changeQty, il.begLocationId, il.begTagNum, il.endLocationId, il.endTagNum,
+        il.tableId, il.recordId, il.info, (SELECT GROUP_CONCAT(ts.TRACKVALUE) FROM invlogtrackingsummary ts WHERE ts.INVLOGID = il.id) AS lots
+      FROM inventorylog il JOIN part p ON p.id = il.partId LEFT JOIN inventorylogtype ilt ON ilt.id = il.typeId
+      WHERE il.id > ${Number(id)} AND p.num LIKE 'SKYTEST-%' ORDER BY il.id`)
+    // The legacy Location object of a location, from the location row and its own tag (the shape GetPickRq returns).
+    const legacyLocation = async (id, shape) => {
+      const r = (await s.q(`SELECT loc.id, loc.typeId, loc.name, loc.description, loc.countedAsAvailable, loc.defaultFlag, loc.activeFlag, loc.pickable,
+          loc.receivable, loc.locationGroupId, lg.name AS groupName, loc.sortOrder, lt.id AS tagId, lt.num AS tagNum
+        FROM location loc JOIN locationgroup lg ON lg.id = loc.locationGroupId LEFT JOIN tag lt ON lt.locationId = loc.id AND lt.typeId = ${LOCATION_TAG}
+        WHERE loc.id = ${Number(id)} ORDER BY lt.id LIMIT 1`))[0]
+      if (!r) throw new Error(`location ${id} is not in the sandbox`)
+      const bit = (v) => v === true || v === 1 || v === '1' || v === 'true'
+      return { ...shape, LocationID: Number(r.id), TypeID: Number(r.typeId), Name: r.name, Description: r.description ?? '', CountedAsAvailable: bit(r.countedAsAvailable),
+        Default: bit(r.defaultFlag), Active: bit(r.activeFlag), Pickable: bit(r.pickable), Receivable: bit(r.receivable), LocationGroupID: Number(r.locationGroupId),
+        LocationGroupName: r.groupName, SortOrder: Number(r.sortOrder), TagID: Number(r.tagId), TagNumber: String(r.tagNum) }
+    }
+    // Finish one legacy pick line on a tag: probe 1's finish-pick, with the tag's location given as the tag's Location.
+    const finishLine = (it, tag, lot, location) => {
+      const trackingItem = { PartTracking: it.Part?.PartTrackingList?.PartTracking, TrackingValue: lot }
+      it.Status = 40
+      it.Tag = { TagID: Number(tag.id), Num: String(tag.num), PartNum: it.Part.Num, Location: location, Quantity: Number(tag.qty),
+        QuantityCommitted: Number(tag.qtyCommitted || 0), Tracking: { TrackingItem: trackingItem }, TypeID: 30 }
+      it.Tracking = { TrackingItem: trackingItem }
+    }
+    // GetPickRq, the changes, SavePickRq, and the read-back. change(items) returns what it chose.
+    const saveRound = async (m, label, change) => {
+      const parts = await pickPartNums(s, m.pickId)
+      const g = await s.write('POST', '/api/legacy/external/GetPickRq', { GetPickRq: { PickNum: m.pickNum } }, { parts, what: `GetPickRq ${m.pickNum}` })
+      const pick = g.body?.FbiJson?.FbiMsgsRs?.GetPickRs?.Pick
+      if (!pick) throw new Error(`GetPickRq gave no pick: ${JSON.stringify(redact(g.body)).slice(0, 400)}`)
+      const items = [].concat(pick.PickItems?.PickItem || [])
+      assertParts(items.map((it) => it.Part?.Num), `pick ${m.pickNum} lines`)
+      const asReturned = JSON.parse(JSON.stringify(items.map((it) => ({ PickItemID: it.PickItemID, Part: it.Part?.Num, Status: it.Status, Location: it.Location, AvailablePickLocations: it.AvailablePickLocations, SlotNumber: it.SlotNumber }))))
+      const chosen = await change(items)
+      const body = { SavePickRq: { Pick: pick } }
+      const r = await s.write('POST', '/api/legacy/external/SavePickRq', body, { parts: chosen.map((c) => c.part), what: `SavePickRq ${m.pickNum} (${label})` })
+      const rs = r.body?.FbiJson?.FbiMsgsRs
+      const file = resolve(LOG_DIR, `probe-location-${label}-${Date.now()}.json`)
+      fs.writeFileSync(file, JSON.stringify(redact({ label, asReturned, chosen, request: body, status: r.status, response: r.body }), null, 2))
+      const saved = { httpStatus: r.status, fbiStatus: rs?.statusCode ?? null, savePickRs: rs?.SavePickRs ? { statusCode: rs.SavePickRs.statusCode, statusMessage: rs.SavePickRs.statusMessage ?? null } : null,
+        message: rs?.statusMessage ?? null, saved: file }
+      const rows = await pickRows(s, m.pickId)
+      const staging = await s.q(`SELECT tag.id, tag.num, tag.qty, tag.qtyCommitted, tag.locationId, loc.name AS location, tt.info AS lot FROM tag JOIN location loc ON loc.id = tag.locationId
+        LEFT JOIN trackingtext tt ON tt.tagId = tag.id AND tt.partTrackingId = 1 WHERE tag.id IN (${inList(rows.map((x) => x.tagId).filter(Boolean))}) ORDER BY tag.id`)
+      show({ asReturned, chosen, saved, pickItemRows: rows, stagingTags: staging, lotTags: await lotTags(), inventoryLog: await invlogSince(m.invlogBefore) })
+      return { saved, rows }
+    }
+    try {
+      if (phase === 'setup') {
+        if ((await s.q(`SELECT id FROM mo WHERE num = ${sqlStr(KEY)}`)).length) throw new Error(`${KEY} already exists in the sandbox — refusing a second setup`)
+        const used = await s.q(`SELECT DISTINCT info FROM trackingtext WHERE info IN (${sqlStr(LOT)}, ${sqlStr(FG_LOT)}) UNION SELECT DISTINCT info FROM trackinginfo WHERE info IN (${sqlStr(LOT)}, ${sqlStr(FG_LOT)})`)
+        if (used.length) throw new Error(`lot(s) ${used.map((r) => r.info).join(', ')} already in the sandbox — refusing`)
+        const part = (await s.q(`SELECT id FROM part WHERE num = ${sqlStr(STUD)}`))[0]
+        const bom = (await s.q(`SELECT id FROM bom WHERE num = ${sqlStr(BOM_NUMBER)} AND activeFlag = 1`))[0]
+        if (!part || !bom) throw new Error(`${STUD} or BOM ${BOM_NUMBER} is not in the sandbox`)
+        const avg = (await s.q(`SELECT avgCost FROM partcost WHERE partId = ${Number(part.id)}`))[0]?.avgCost ?? null
+        const invlogBefore = Number((await s.q('SELECT MAX(id) AS m FROM inventorylog'))[0].m)
+        // 1. the add (D3a2: the Fishbowl average as the unit cost)
+        const addBody = { location: { id: RECEIVING }, quantity: '1', uom: { id: 1 }, unitCost: costString(avg), note: NOTE, trackingItems: [{ partTracking: { id: 1 }, value: LOT }] }
+        const a = await s.write('POST', `/api/parts/${Number(part.id)}/inventory/add`, addBody, { parts: [STUD], what: `add 1 ${STUD} lot ${LOT} to Receiving` })
+        show({ add: { body: addBody, fishbowlAverage: avg, status: a.status, response: a.status >= 300 ? a.body : undefined } })
+        if (a.status >= 300) throw new Error(`the add answered ${a.status} — stopping here, no retry`)
+        // 2. the MO for 1, created and issued (the D1 body)
+        const bomParts = (await s.q(`SELECT p.num AS partNum FROM bomitem bi JOIN part p ON p.id = bi.partId WHERE bi.bomId = ${Number(bom.id)}`)).map((r) => r.partNum)
+        const moBody = { number: KEY, locationGroup: { id: 1 }, configurations: [{ bom: { id: Number(bom.id) }, quantity: '1' }] }
+        const c = await s.write('POST', '/api/manufacture-orders', moBody, { parts: bomParts, what: `create MO ${KEY}` })
+        show({ create: { body: moBody, status: c.status, id: c.body?.id, number: c.body?.number, moStatus: c.body?.status } })
+        if (c.status !== 200 || c.body?.number !== KEY) throw new Error(`create answered ${c.status}: ${JSON.stringify(c.body).slice(0, 400)} — stopping here`)
+        const i = await s.write('POST', `/api/manufacture-orders/${c.body.id}/issue`, undefined, { parts: bomParts, what: `issue MO ${KEY}` })
+        show({ issue: { status: i.status, moStatus: i.body?.status } })
+        if (i.status !== 200) throw new Error(`issue answered ${i.status} — stopping here`)
+        const ids = await moIds(s, c.body.id)
+        const st = state(); st.mos[KEY] = { number: KEY, moId: c.body.id, ...ids, qty: 1, invlogBefore, stud: Number(part.id) }; saveState(st)
+        // 3. start the pick; where did Fishbowl source the STUD line?
+        const pickParts = await pickPartNums(s, ids.pickId)
+        const r = await s.write('POST', `/api/picks/${ids.pickId}/start`, undefined, { parts: pickParts, what: `start pick ${ids.pickId}` })
+        const rows = await pickRows(s, ids.pickId)
+        const studLine = rows.find((x) => x.partNum === STUD)
+        show({ start: { status: r.status, pickStatus: r.body?.status, error: r.status >= 300 ? r.body : undefined }, recorded: st.mos[KEY], pickItemRows: rows, lotTags: await lotTags() })
+        show(Number(studLine?.srcLocationId) === RECEIVING
+          ? `Fishbowl sourced the ${STUD} line from Receiving: the situation did not reproduce. Stop here.`
+          : `Fishbowl sourced the ${STUD} line from location ${studLine?.srcLocationId ?? 'none'}; lot ${LOT} is in Receiving. Ready for route1.`)
+        return
+      }
+      const m = need(KEY)
+      if (phase === 'route1') {
+        const before = await pickRows(s, m.pickId)
+        const stud = before.find((x) => x.partNum === STUD)
+        if (!stud || Number(stud.statusId) !== 20) throw new Error(`the ${STUD} line is not Started (${stud?.status ?? 'missing'}) — route 1 is not run`)
+        if (Number(stud.srcLocationId) === RECEIVING) throw new Error(`the ${STUD} line is sourced from Receiving — nothing to probe`)
+        await saveRound(m, 'route1', async (items) => {
+          const chosen = []
+          for (const it of items) {
+            if (Number(it.Status) !== 20) continue
+            if (it.Part.Num === STUD) {
+              const tag = (await lotTags()).find((t) => Number(t.locationId) === RECEIVING && Number(t.typeId) === 30 && Number(t.qty) - Number(t.qtyCommitted || 0) >= Number(it.Quantity))
+              if (!tag) throw new Error(`no on-hand Receiving tag of ${STUD} lot ${LOT} covers the line`)
+              const receiving = await legacyLocation(RECEIVING, it.Location)
+              it.Location = receiving
+              finishLine(it, tag, LOT, receiving)
+              chosen.push({ part: STUD, lot: LOT, tagId: Number(tag.id), tagNum: String(tag.num), location: 'Receiving (line re-pointed)' })
+              continue
+            }
+            // as the handler does today: the lowest-id on-hand tag in the line's own location that covers it
+            const tag = (await s.q(`SELECT tag.id, tag.num, tag.qty, tag.qtyCommitted, tt.info AS lot FROM tag JOIN part p ON p.id = tag.partId
+              JOIN trackingtext tt ON tt.tagId = tag.id AND tt.partTrackingId = 1 WHERE p.num = ${sqlStr(it.Part.Num)} AND tag.typeId = 30
+              AND tag.locationId = ${Number(it.Location?.LocationID)} AND tag.qty - COALESCE(tag.qtyCommitted, 0) >= ${Number(it.Quantity)} ORDER BY tag.id LIMIT 1`))[0]
+            if (!tag) throw new Error(`no on-hand tag of ${it.Part.Num} in location ${it.Location?.LocationID} covers its line`)
+            finishLine(it, tag, tag.lot, it.Location)
+            chosen.push({ part: it.Part.Num, lot: tag.lot, tagId: Number(tag.id), tagNum: String(tag.num), location: it.Location?.Name })
+          }
+          return chosen
+        })
+        return
+      }
+      if (phase === 'route2') {
+        const before = await pickRows(s, m.pickId)
+        const stud = before.find((x) => x.partNum === STUD)
+        if (!stud || Number(stud.statusId) === 40) throw new Error(`the ${STUD} line is ${stud?.status ?? 'missing'} — route 2 is not run`)
+        const to = Number(stud.srcLocationId)
+        if (!to || to === RECEIVING) throw new Error(`the ${STUD} line's source is ${stud.srcLocationId ?? 'none'} — route 2 is not run`)
+        const moveBody = { sourceLocation: { id: RECEIVING }, location: { id: to }, quantity: '1', uom: { id: 1 }, note: NOTE, trackingItems: [{ partTracking: { id: 1 }, value: LOT }] }
+        const mv = await s.write('POST', `/api/parts/${Number(m.stud)}/inventory/move`, moveBody, { parts: [STUD], what: `move 1 ${STUD} lot ${LOT} from Receiving to location ${to}` })
+        show({ move: { body: moveBody, status: mv.status, response: mv.body }, lotTags: await lotTags(), inventoryLog: await invlogSince(m.invlogBefore) })
+        if (mv.status >= 300) throw new Error(`the move answered ${mv.status} — stopping here, no retry`)
+        await saveRound(m, 'route2', async (items) => {
+          const it = items.find((x) => x.Part?.Num === STUD)
+          const tag = (await lotTags()).find((t) => Number(t.locationId) === Number(it.Location?.LocationID) && Number(t.typeId) === 30 && Number(t.qty) - Number(t.qtyCommitted || 0) >= Number(it.Quantity))
+          if (!tag) throw new Error(`after the move, no tag of ${STUD} lot ${LOT} is in the line's location ${it.Location?.LocationID}`)
+          finishLine(it, tag, LOT, it.Location)
+          return [{ part: STUD, lot: LOT, tagId: Number(tag.id), tagNum: String(tag.num), location: it.Location?.Name }]
+        })
+        return
+      }
+      if (phase === 'fulfill') {
+        const wo = await s.read(`/api/work-orders/${m.woId}`)
+        const items = wo.body?.woItems || []
+        const fg = items.find((it) => it.type?.id === 10 || it.type?.name === 'Finished Good')
+        if (!fg) throw new Error('no finished-good item on the work order')
+        const body = {
+          finishedGoods: [{ itemId: fg.id, quantityUsed: '1', quantityScrapped: '0', destinationLocationId: RECEIVING,
+            tracking: { trackingItems: [{ partTracking: { id: 1 }, value: FG_LOT }] } }],
+          splitWorkOrder: false,
+        }
+        const r = await s.write('POST', `/api/work-orders/${m.woId}/fulfill`, body, { parts: items.map((it) => it.part?.name).filter(Boolean), what: `fulfill WO ${m.woId}` })
+        show({ fulfill: { body, status: r.status, response: r.status >= 300 ? r.body : { status: r.body?.status, number: r.body?.number } } })
+      }
+      // read (and the read-back after fulfill)
+      const mo = await s.q(`SELECT mo.id, mo.num, ms.name AS status FROM mo LEFT JOIN mostatus ms ON ms.id = mo.statusId WHERE mo.id = ${Number(m.moId)}`)
+      const woItems = await s.q(`SELECT wi.id, wi.typeId, p.num AS partNum, wi.qtyTarget, wi.qtyUsed, wi.qtyScrapped FROM woitem wi JOIN part p ON p.id = wi.partId WHERE wi.woId = ${Number(m.woId)} ORDER BY wi.typeId, p.num`)
+      const woTracking = await s.q(`SELECT p.num AS partNum, wi.typeId, ti.info AS lot, ti.qty FROM trackinginfo ti JOIN woitem wi ON wi.id = ti.recordId JOIN part p ON p.id = wi.partId
+        WHERE ti.tableId = ${T_WOITEM} AND wi.woId = ${Number(m.woId)} ORDER BY wi.typeId, p.num`)
+      const fgLot = await s.q(`SELECT tag.id, tag.num, tag.qty, loc.name AS location FROM tag JOIN part p ON p.id = tag.partId JOIN location loc ON loc.id = tag.locationId
+        JOIN trackingtext tt ON tt.tagId = tag.id AND tt.partTrackingId = 1 WHERE p.num = ${sqlStr(BOM_NUMBER)} AND tt.info = ${sqlStr(FG_LOT)}`)
+      show({ recorded: m, mo, woItems, woTracking, pickItemRows: await pickRows(s, m.pickId), lotTags: await lotTags(), finishedLot: fgLot, inventoryLog: await invlogSince(m.invlogBefore) })
     } finally { await s.close() }
   },
 

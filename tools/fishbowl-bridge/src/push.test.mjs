@@ -156,16 +156,13 @@ test('a halt set by an MO command also stops wo_post', async () => {
   resetMoHalt()
 })
 
-test('D-ASM-62: a wo_post refused for a lot in another location sets no halt; the next MO command in the same run executes', async () => {
+test('D-ASM-69: a wo_post refused for a lot in another location group sets no halt; the next MO command in the same run executes', async () => {
   resetMoHalt()
   const finished = []
-  // the post: Fishbowl sources the PIN line from location 5 once the pick is started; lot 58663 is only in Stock
+  // the post: lot 58663 of SKYTEST-PIN is on hand only in location 70, in another location group than the MO's
+  // (a lot elsewhere in the MO's group is no longer refused: the pick save re-points the line, D-ASM-69)
   const fb = fakeFishbowl(world((w) => {
-    w.answers['POST /api/picks/:id/start'] = (b, x) => {
-      x.picks[0].statusId = 20
-      x.lines.forEach((l) => { l.statusId = 20; l.srcLocationId = l.partNum === 'SKYTEST-PIN' ? 5 : 1; l.srcLocationName = l.partNum === 'SKYTEST-PIN' ? 'Shelf B' : 'Stock' })
-      return { status: 200, body: { status: 'Started' } }
-    }
+    Object.assign(w.tags.find((t) => t.part === 'SKYTEST-PIN'), { locationId: 70, locationName: 'Other Stock', locationGroupId: 6 })
   }))
   // the MO command after it: a new MO on the test BOM
   const both = {
@@ -186,12 +183,11 @@ test('D-ASM-62: a wo_post refused for a lot in another location sets no halt; th
   const nextMo = { id: 72, kind: 'mo_create', dry_run: false, payload: { mo_number: 'SKYTEST-AB-00031', bom_number: 'SKYTEST-STUD-ASSEMBLY', quantity: 2, issue: true, write_part_prefix: 'SKYTEST-' } }
   await runPushCommands(both, queueOf([woPostCmd(), nextMo], finished), { cfg: postCfg(), log: quiet, max: 3, fishbowlVersion: '26.11' })
   assert.equal(finished[0].ok, false)
-  assert.match(finished[0].error, /SKYTEST-PIN lot 58663 is in Stock \(location 1\), but Fishbowl sourced the pick line from Shelf B \(location 5\)\. The pick was started and nothing else was written; post this build by hand/)
+  assert.match(finished[0].error, /lot 58663 of SKYTEST-PIN is not on hand in the MO's location group: it is in Other Stock \(location 70\), in another location group\. Nothing was written; post this build by hand/)
   assert.equal(finished[0].result.halted, false)
   assert.equal(moHaltState(), null)
   assert.deepEqual([finished[1].id, finished[1].ok, finished[1].result.fb_mo_id, finished[1].result.status], [72, true, 5800, 'Issued'])
-  assert.deepEqual(both.calls, ['POST /api/picks/21700/start', 'POST /api/legacy/external/GetPickRq',
-    'POST /api/manufacture-orders', 'POST /api/manufacture-orders/5800/issue'])
+  assert.deepEqual(both.calls, ['POST /api/manufacture-orders', 'POST /api/manufacture-orders/5800/issue']) // the post sent nothing
   resetMoHalt()
 })
 

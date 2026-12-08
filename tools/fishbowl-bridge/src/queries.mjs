@@ -523,6 +523,24 @@ export const q = {
   woFinishedLots: (woId) => `SELECT wi.id AS woItemId, ti.info AS lotNumber, ti.qty
     FROM woitem wi JOIN trackinginfo ti ON ti.recordId = wi.id AND ti.tableId = -355941248 AND ti.partTrackingId = 1
     WHERE wi.woId = ${Number(woId)} AND wi.typeId = 10 ORDER BY ti.id`,
+  // ── Bridge 1.15 (S17 D3b, D-ASM-69): a lot picked from wherever it is in the MO's location group ──────────────
+  // The locations a recorded lot's tags sit in, with what the pick save's legacy Location object carries: the row
+  // and the location's own tag (tag.typeId 10; Stock's is tag 1, Receiving's tag 3 on the sandbox). Lowest tag first.
+  woPostLocations: (ids) => `SELECT loc.id, loc.typeId, loc.name, loc.description, loc.countedAsAvailable, loc.defaultFlag, loc.activeFlag,
+      loc.pickable, loc.receivable, loc.locationGroupId, lg.name AS locationGroupName, loc.sortOrder, lt.id AS locationTagId, lt.num AS locationTagNum
+    FROM location loc JOIN locationgroup lg ON lg.id = loc.locationGroupId
+    LEFT JOIN tag lt ON lt.locationId = loc.id AND lt.typeId = 10
+    WHERE loc.id IN (${(ids || []).map(Number).filter(Number.isFinite).join(',') || '0'}) ORDER BY loc.id, lt.id`,
+  // The pick save's move of each pick line off its source tag: the yld rows of the inventory log (tableId -1515431424,
+  // recordId = the pick line). Locations, not tag numbers: Fishbowl reuses an emptied tag's number.
+  woPostPickMoves: (pickItemIds) => `SELECT il.id, il.recordId AS pickItemId, il.changeQty, il.begLocationId, il.endLocationId
+    FROM inventorylog il WHERE il.tableId = -1515431424 AND il.recordId IN (${(pickItemIds || []).map(Number).filter(Number.isFinite).join(',') || '0'})
+    ORDER BY il.id`,
+  // The lots the fulfill consumed, on the work order's raw-good lines (trackinginfo on the woitem, table -355941248).
+  woPostConsumedLots: (woId) => `SELECT wi.id AS woItemId, part.num AS partNum, ti.info AS lotNumber, ti.qty
+    FROM woitem wi JOIN part ON part.id = wi.partId
+    JOIN trackinginfo ti ON ti.recordId = wi.id AND ti.tableId = -355941248 AND ti.partTrackingId = 1
+    WHERE wi.woId = ${Number(woId)} AND wi.typeId = 20 ORDER BY wi.id, ti.id`,
 
   // ── Bridge 1.14 (S17 D3a, D-ASM-65) ──────────────────────────────────────────────────────────────────────
   // The inventory add (inventoryAdd.mjs). Columns and lengths as read on the 26.11 sandbox on 2026-12-07: an add's note

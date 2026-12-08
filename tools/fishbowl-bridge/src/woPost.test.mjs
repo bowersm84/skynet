@@ -2,8 +2,9 @@
 // Run: node --test src/woPost.test.mjs
 //
 // The fake answers the handler's own SQL (queries.mjs) and the five REST calls the probes proved, and applies them
-// the way the sandbox did in probes 1 and 2: the start moves the lines to Started from Stock, the pick save finishes
-// a line on the tag and lot it is given, the fulfill consumes what the pick lines hold and receives the finished lot.
+// the way the sandbox did in probes 1 and 2 and the pick-location probe of December 8, 2026: the start moves the
+// lines to Started from Stock, the pick save finishes a line on the tag and lot it is given, from that tag's own
+// location, and logs the move; the fulfill consumes what the pick lines hold and receives the finished lot.
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { MoRefusal, MoUnexpected } from './mo.mjs'
@@ -39,7 +40,7 @@ test('1. a clean post: start, GetPickRq, SavePickRq, the work-order GET and the 
   assert.deepEqual([r.fb_mo_id, r.mo_number, r.wo_id, r.wo_number, r.pick_id, r.pick_number, r.status, r.produced, r.scrapped, r.finished_lot, r.resumed, r.already],
     [5723, 'SKYTEST-AB-00021', 9400, 'SKYTEST-AB-00021:001', 21700, 'WSKYTEST-AB-00021:001', 'Fulfilled', 10, 0, '80004', false, false])
   assert.deepEqual(r.destination, { id: 3, name: 'Receiving' })
-  assert.deepEqual(r.lots[0], { part: 'SKYTEST-CUP', lot: '100147', tag_id: 104700, tag_num: '141300', qty: 10 })
+  assert.deepEqual(r.lots[0], { part: 'SKYTEST-CUP', lot: '100147', tag_id: 104700, tag_num: '141300', qty: 10, location_id: 1, location: 'Stock', repointed: false })
   assert.equal(r.writes.length, 4) // start, GetPickRq, SavePickRq, fulfill (the GET is a read)
   assert.ok(!JSON.stringify(r).includes(TICKET), 'the legacy Ticket never reaches the result')
 })
@@ -219,40 +220,63 @@ test('12. tag choice: the lowest tag id that covers the line wins; none covering
   assert.equal(short.calls.length, 0)
 })
 
-// ── 13. A lot in another location than the pick line's source: a hand post, not a halt (D-ASM-62) ─────────────────
-// Fishbowl sources the PIN line from location 5 ("Shelf B"); lot 58663 is only in Stock (location 1).
+// ── 13. Each lot picked from wherever it is in the MO's location group (D-ASM-69, amends D-ASM-62) ───────────────
+// AB-00032: the STUD lot sits in Receiving (where machined lots are added) while Fishbowl's start sources the line
+// from Stock. The pick save re-points the line to Receiving — route 1 of the sandbox probe of December 8, 2026.
+const studInReceiving = (w) => Object.assign(w.tags.find((t) => t.part === 'SKYTEST-STUD'), { locationId: 3, locationName: 'Receiving' })
+const startedFromStock = (w) => { w.picks[0].statusId = 20; w.lines.forEach((l) => { l.statusId = 20; l.srcLocationId = 1; l.srcLocationName = 'Stock' }) }
+// Receiving's legacy Location, as the probe sent it (the fake's GetPickRq Location is the template)
+const RECEIVING_LOCATION = { LocationID: 3, TypeID: 30, Name: 'Receiving', Description: 'The staging area for receiving.', CountedAsAvailable: true, Default: true,
+  Active: true, Pickable: true, Receivable: true, LocationGroupID: 1, LocationGroupName: 'Main', SortOrder: 10002, TagID: 3, TagNumber: '3' }
+const capture = () => { const lines = []; return { lines, log: { info: (m) => lines.push(m), warn: (m) => lines.push(m), error: (m) => lines.push(m) } } }
+const saveItem = (fb, part) => fb.calls.find((c) => c.path.endsWith('/SavePickRq')).body.SavePickRq.Pick.PickItems.PickItem.find((it) => it.Part.Num === part)
+
+test('13a. line in Stock, lot in Receiving, the pick already started: the line is re-pointed to Receiving and the post goes through', async () => {
+  const w = world((x) => { startedFromStock(x); studInReceiving(x) })
+  const fb = fakeFishbowl(w)
+  const { lines, log } = capture()
+  const r = await runWoPost(fb, cmd(), ctx({ log }))
+  assert.deepEqual(sent(fb), ['POST /api/legacy/external/GetPickRq', 'POST /api/legacy/external/SavePickRq', 'GET /api/work-orders/9400', 'POST /api/work-orders/9400/fulfill'])
+  const stud = saveItem(fb, 'SKYTEST-STUD')
+  assert.deepEqual(stud.Location, RECEIVING_LOCATION)
+  assert.deepEqual(stud.Tag.Location, RECEIVING_LOCATION)
+  assert.deepEqual([stud.Status, stud.Tag.TagID, stud.Tag.Num, stud.Tracking.TrackingItem.TrackingValue], [40, 104703, '141303', '100452'])
+  // the other lines go back as probe 1 proved: their own Location, as GetPickRq returned it
+  assert.deepEqual(saveItem(fb, 'SKYTEST-CUP').Location, { LocationID: 1, Name: 'Stock', LocationGroupID: 1 })
+  assert.deepEqual(saveItem(fb, 'SKYTEST-CUP').Tag.Location, { LocationID: 1, Name: 'Stock', LocationGroupID: 1 })
+  // the line left the Receiving tag, and the work order consumed the recorded lot
+  assert.deepEqual(w.moves.find((m) => m.pickItemId === 131703), { id: w.moves.find((m) => m.pickItemId === 131703).id, pickItemId: 131703, changeQty: 10, begLocationId: 3, endLocationId: 3315 })
+  assert.equal(r.status, 'Fulfilled')
+  assert.deepEqual(r.lots[3], { part: 'SKYTEST-STUD', lot: '100452', tag_id: 104703, tag_num: '141303', qty: 10, location_id: 3, location: 'Receiving', repointed: true })
+  assert.ok(lines.some((m) => /pick WSKYTEST-AB-00021:001 finished on .* · picked 100452 from Receiving$/.test(m)), lines.join('\n'))
+})
+
+test('13b. the source known only after the start: the start sources Stock, the save re-points the line, the post goes through', async () => {
+  const fb = fakeFishbowl(world(studInReceiving))
+  const r = await runWoPost(fb, cmd(), ctx())
+  assert.deepEqual(sent(fb), ['POST /api/picks/21700/start', 'POST /api/legacy/external/GetPickRq', 'POST /api/legacy/external/SavePickRq',
+    'GET /api/work-orders/9400', 'POST /api/work-orders/9400/fulfill'])
+  assert.deepEqual(saveItem(fb, 'SKYTEST-STUD').Location, RECEIVING_LOCATION)
+  assert.equal(r.lots[3].repointed, true)
+  assert.equal(r.lots.filter((l) => l.repointed).length, 1)
+})
+
+test('13c. the lot already in the line\'s location: the body is unchanged (probe 1\'s), nothing re-pointed, no route in the log', async () => {
+  const fb = fakeFishbowl(world(startedFromStock))
+  const { lines, log } = capture()
+  const r = await runWoPost(fb, cmd(), ctx({ log }))
+  for (const part of COMPONENTS) {
+    assert.deepEqual(saveItem(fb, part).Location, { LocationID: 1, Name: 'Stock', LocationGroupID: 1 })
+    assert.deepEqual(saveItem(fb, part).Tag.Location, { LocationID: 1, Name: 'Stock', LocationGroupID: 1 })
+  }
+  assert.ok(r.lots.every((l) => l.repointed === false))
+  assert.ok(!lines.some((m) => / · picked /.test(m)))
+})
+
+// Fishbowl sources the PIN line from location 5 ("Shelf B", not its type's default); the other lines from Stock.
 const pinFromShelfB = (l) => { l.statusId = 20; l.srcLocationId = l.partNum === 'SKYTEST-PIN' ? 5 : 1; l.srcLocationName = l.partNum === 'SKYTEST-PIN' ? 'Shelf B' : 'Stock' }
 
-test('13a. location mismatch known before the start (the pick already started): MoRefusal, zero writes, no halt', async () => {
-  const fb = fakeFishbowl(world((w) => { w.picks[0].statusId = 20; w.lines.forEach(pinFromShelfB) }))
-  await assert.rejects(runWoPost(fb, cmd(), ctx()), (e) => e instanceof MoRefusal && !e.halt
-    && /SKYTEST-PIN lot 58663 is in Stock \(location 1\), but Fishbowl sources the pick line from Shelf B \(location 5\)\. Nothing was written; post this build by hand$/.test(e.message))
-  assert.equal(fb.calls.length, 0)
-  assert.ok(!sent(fb).includes('POST /api/legacy/external/SavePickRq') && !sent(fb).some((c) => c.endsWith('/fulfill')))
-})
-
-test('13b. location mismatch known only after the start: MoRefusal; only the start and GetPickRq were sent; the message says the pick was started', async () => {
-  const fb = fakeFishbowl(world((w) => {
-    w.answers['POST /api/picks/:id/start'] = (b, x) => {
-      x.picks[0].statusId = 20
-      x.lines.forEach(pinFromShelfB)
-      return { status: 200, body: { status: 'Started' } }
-    }
-  }))
-  await assert.rejects(runWoPost(fb, cmd(), ctx()), (e) => e instanceof MoRefusal && !e.halt
-    && /SKYTEST-PIN lot 58663 is in Stock \(location 1\), but Fishbowl sourced the pick line from Shelf B \(location 5\)\. The pick was started and nothing else was written; post this build by hand$/.test(e.message))
-  assert.deepEqual(sent(fb), ['POST /api/picks/21700/start', 'POST /api/legacy/external/GetPickRq'])
-  assert.ok(!sent(fb).includes('POST /api/legacy/external/SavePickRq') && !sent(fb).some((c) => c.endsWith('/fulfill')))
-})
-
-test('13c. a retry after 13b refuses before any write: the started line now says where it is sourced from', async () => {
-  const w = world((x) => { x.picks[0].statusId = 20; x.lines.forEach(pinFromShelfB) })
-  const retry = fakeFishbowl(w)
-  await assert.rejects(runWoPost(retry, cmd({ attempt: 2 }), ctx()), (e) => e instanceof MoRefusal && /Nothing was written; post this build by hand$/.test(e.message))
-  assert.equal(retry.calls.length, 0)
-})
-
-test('13d. a lot in the source location wins over a lower tag id elsewhere', async () => {
+test('13d. a lot in the source location wins over a lower tag id elsewhere; the line is not re-pointed', async () => {
   const fb = fakeFishbowl(world((w) => {
     w.picks[0].statusId = 20
     w.lines.forEach(pinFromShelfB)
@@ -260,7 +284,118 @@ test('13d. a lot in the source location wins over a lower tag id elsewhere', asy
     w.tags.push({ tagId: 104799, tagNum: '141399', part: 'SKYTEST-PIN', lot: '58663', qty: 50, qtyCommitted: 0, locationId: 5, locationName: 'Shelf B', locationGroupId: 1, typeId: 30 })
   }))
   const r = await runWoPost(fb, cmd(), ctx({ dryRun: true }))
-  assert.deepEqual(r.would.find((x) => x.lines).lines.find((l) => l.part === 'SKYTEST-PIN').tag_id, 104799)
+  const pin = r.would.find((x) => x.lines).lines.find((l) => l.part === 'SKYTEST-PIN')
+  assert.deepEqual([pin.tag_id, pin.location_id, pin.source_location_id, pin.repoint], [104799, 5, 5, false])
+})
+
+test('13e. the PIN line sourced from Shelf B, its lot only in Stock: re-pointed to Stock with Stock\'s full Location', async () => {
+  const fb = fakeFishbowl(world((w) => { w.picks[0].statusId = 20; w.lines.forEach(pinFromShelfB) }))
+  const { lines, log } = capture()
+  const r = await runWoPost(fb, cmd(), ctx({ log }))
+  const stock = { LocationID: 1, TypeID: 10, Name: 'Stock', Description: 'The default stock location.', CountedAsAvailable: true, Default: true,
+    Active: true, Pickable: true, Receivable: true, LocationGroupID: 1, LocationGroupName: 'Main', SortOrder: 10000, TagID: 1, TagNumber: '1' }
+  assert.deepEqual(saveItem(fb, 'SKYTEST-PIN').Location, stock)
+  assert.deepEqual(saveItem(fb, 'SKYTEST-PIN').Tag.Location, stock)
+  assert.equal(r.status, 'Fulfilled')
+  assert.deepEqual(r.lots.filter((l) => l.repointed).map((l) => [l.part, l.location_id]), [['SKYTEST-PIN', 1]])
+  assert.ok(lines.some((m) => / · picked 58663 from Stock$/.test(m)), lines.join('\n'))
+})
+
+test('13f. re-pointed to a location that is not its type\'s default: Default is left out, as GetPickRq leaves it out', async () => {
+  const fb = fakeFishbowl(world((w) => {
+    startedFromStock(w)
+    Object.assign(w.tags.find((t) => t.part === 'SKYTEST-CUP'), { locationId: 5, locationName: 'Shelf B' })
+  }))
+  await runWoPost(fb, cmd(), ctx())
+  const cup = saveItem(fb, 'SKYTEST-CUP')
+  assert.equal(cup.Location.LocationID, 5)
+  assert.equal(cup.Location.TagID, 5)
+  assert.ok(!('Default' in cup.Location))
+})
+
+// ── 13. Still refused, before any write ──
+test('13g. the lot only in another location group: refused with where it is, zero calls', async () => {
+  const fb = fakeFishbowl(world((w) => Object.assign(w.tags.find((t) => t.part === 'SKYTEST-STUD'), { locationId: 70, locationName: 'Other Stock', locationGroupId: 6 })))
+  await assert.rejects(runWoPost(fb, cmd(), ctx()), (e) => e instanceof MoRefusal && !e.halt
+    && /^lot 100452 of SKYTEST-STUD is not on hand in the MO's location group: it is in Other Stock \(location 70\), in another location group\. Nothing was written; post this build by hand$/.test(e.message))
+  assert.equal(fb.calls.length, 0)
+})
+
+test('13h. the lot only where Fishbowl does not pick from: refused, zero calls', async () => {
+  const fb = fakeFishbowl(world((w) => Object.assign(w.tags.find((t) => t.part === 'SKYTEST-STUD'), { locationId: 60, locationName: 'Locked' })))
+  await assert.rejects(runWoPost(fb, cmd(), ctx()), (e) => e instanceof MoRefusal && !e.halt
+    && /^lot 100452 of SKYTEST-STUD covers the line only in Locked \(location 60\), where Fishbowl does not pick from/.test(e.message))
+  assert.equal(fb.calls.length, 0)
+})
+
+test('13i. the lot split over two tags in different locations, neither covering the line: refused, zero calls', async () => {
+  const fb = fakeFishbowl(world((w) => {
+    Object.assign(w.tags.find((t) => t.part === 'SKYTEST-STUD'), { qty: 6 })
+    w.tags.push({ tagId: 104790, tagNum: '141390', part: 'SKYTEST-STUD', lot: '100452', qty: 6, qtyCommitted: 0, locationId: 3, locationName: 'Receiving', locationGroupId: 1, typeId: 30 })
+  }))
+  await assert.rejects(runWoPost(fb, cmd(), ctx()), (e) => e instanceof MoRefusal && /no single tag of SKYTEST-STUD lot 100452 covers the line: the largest available is 6, the line needs 10/.test(e.message))
+  assert.equal(fb.calls.length, 0)
+})
+
+// ── 13. After a write: Fishbowl's answer and the read-back ──
+test('13j. the re-point refused by Fishbowl (SavePickRs 2100): MoUnexpected, the halt, no fulfill', async () => {
+  const fb = fakeFishbowl(world((w) => {
+    startedFromStock(w)
+    studInReceiving(w)
+    w.answers['POST /api/legacy/external/SavePickRq'] = () => ({ status: 200,
+      body: { FbiJson: { Ticket: { Key: TICKET }, FbiMsgsRs: { statusCode: 1000, SavePickRs: { statusCode: 2100, statusMessage: 'Location is not valid for this pick item' } } } } })
+  }))
+  await assert.rejects(runWoPost(fb, cmd(), ctx()), (e) => e instanceof MoUnexpected && e.halt === true
+    && /SavePickRs\.statusCode 2100/.test(e.message) && !e.message.includes(TICKET))
+  assert.deepEqual(sent(fb), ['POST /api/legacy/external/GetPickRq', 'POST /api/legacy/external/SavePickRq'])
+  assert.equal(saveItem(fb, 'SKYTEST-STUD').Location.LocationID, 3)
+})
+
+test('13k. the save answers 1000 but the line left another location: MoUnexpected before the fulfill', async () => {
+  const fb = fakeFishbowl(world((w) => { startedFromStock(w); studInReceiving(w) }))
+  // the fake saves the pick as the sandbox did; then its inventory log is made to show the STUD leaving Stock
+  const save = fb.call.bind(fb)
+  fb.call = async (...a) => {
+    const r = await save(...a)
+    if (a[1].endsWith('/SavePickRq')) fb.w.moves.forEach((m) => { if (m.pickItemId === 131703) m.begLocationId = 1 })
+    return r
+  }
+  await assert.rejects(runWoPost(fb, cmd(), ctx()), (e) => e instanceof MoUnexpected && e.halt === true
+    && /the inventory log shows SKYTEST-STUD line 131703 moving 10 from location\(s\) 1, not 10 from Receiving \(location 3\)/.test(e.message))
+  assert.ok(!sent(fb).some((c) => c.endsWith('/fulfill')))
+})
+
+test('13l. the fulfill consumed another lot than the recorded one: the post went through, a person checks it', async () => {
+  const fb = fakeFishbowl(world((w) => {
+    startedFromStock(w)
+    studInReceiving(w)
+    w.afterFulfill = (x) => { x.consumed.find((c) => c.partNum === 'SKYTEST-STUD').lotNumber = '100449' }
+  }))
+  await assert.rejects(runWoPost(fb, cmd(), ctx()), (e) => e instanceof MoUnexpected && e.halt === true
+    && /The post went through in Fishbowl/.test(e.message) && /SKYTEST-STUD was consumed from lot 100449, not 100452/.test(e.message))
+  assert.equal(sent(fb).filter((c) => c.endsWith('/fulfill')).length, 1)
+})
+
+// ── 13. The dry run says where each lot is picked from ──
+test('13m. dry run, the pick started from Stock and the STUD lot in Receiving: nothing sent; `would` and the log name the route', async () => {
+  const fb = fakeFishbowl(world((w) => { startedFromStock(w); studInReceiving(w) }))
+  const { lines, log } = capture()
+  const r = await runWoPost(fb, cmd(), ctx({ dryRun: true, log }))
+  assert.equal(fb.calls.length, 0)
+  const save = r.would.find((x) => x.lines)
+  assert.deepEqual(save.lines.find((l) => l.part === 'SKYTEST-STUD'),
+    { pickItemId: 131703, part: 'SKYTEST-STUD', qty: 10, Status: 40, lot: '100452', tag_id: 104703, tag_num: '141303', location_id: 3, location: 'Receiving',
+      source_location_id: 1, repoint: true })
+  assert.deepEqual(save.lines.filter((l) => l.repoint).length, 1)
+  assert.ok(lines.some((m) => /DRY RUN — would .* · would pick 100452 from Receiving$/.test(m)), lines.join('\n'))
+})
+
+test('13n. dry run before the start: the source is not known yet, so `repoint` is null and the lot\'s location is shown', async () => {
+  const fb = fakeFishbowl(world(studInReceiving))
+  const r = await runWoPost(fb, cmd(), ctx({ dryRun: true }))
+  assert.equal(fb.calls.length, 0)
+  const stud = r.would.find((x) => x.lines).lines.find((l) => l.part === 'SKYTEST-STUD')
+  assert.deepEqual([stud.location_id, stud.location, stud.source_location_id, stud.repoint], [3, 'Receiving', null, null])
 })
 
 // ── 14. A finished lot that already exists is posted into (D-ASM-64) ───────────────────────────────────────────────

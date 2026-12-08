@@ -1,6 +1,8 @@
 // woPostFake.mjs — test support for woPost.test.mjs and push.test.mjs (D-ASM-61): a fake Fishbowl that answers the
 // automatic post's own SQL (queries.mjs) and the five REST calls the probes proved, and applies them the way the
-// sandbox did in probes 1 and 2. Not a test file itself; no I/O.
+// sandbox did in probes 1 and 2 and the pick-location probe of December 8 (D-ASM-69): the pick save takes each line
+// off the tag it is given, from that tag's own location, and logs the move; the fulfill consumes the lines' lots.
+// Not a test file itself; no I/O.
 import { q } from './queries.mjs'
 import { WO_POST_KIND } from './woPost.mjs'
 
@@ -21,6 +23,9 @@ export const cmd = (over = {}) => ({ id: 51, kind: WO_POST_KIND, dry_run: false,
 export const ctx = (over = {}) => ({ cfg: cfg(), log: quiet, dryRun: false, fishbowlVersion: '26.11', ...over })
 
 // ── The fake ──────────────────────────────────────────────────────────────────────────────────────────────────
+const loc = (id, typeId, name, description, sortOrder, defaultFlag) => ({ id, typeId, name, description, countedAsAvailable: true, defaultFlag,
+  activeFlag: true, pickable: true, receivable: true, locationGroupId: 1, locationGroupName: 'Main', sortOrder, locationTagId: id, locationTagNum: String(id) })
+
 export function world(mut = () => {}) {
   const w = {
     mo: { id: 5723, num: 'SKYTEST-AB-00021', statusId: 20, locationGroupId: 1, bom: PART, parts: [PART, ...COMPONENTS] },
@@ -33,7 +38,16 @@ export function world(mut = () => {}) {
     tags: COMPONENTS.map((p, i) => ({ tagId: 104700 + i, tagNum: String(141300 + i), part: p, lot: LOTS[p], qty: 500, qtyCommitted: 0,
       locationId: 1, locationName: 'Stock', locationGroupId: 1, typeId: 30 })),
     tracking: Object.fromEntries([PART, ...COMPONENTS].map((p) => [p, [1]])),
-    locations: { 3: { id: 3, name: 'Receiving', activeFlag: true, locationGroupId: 1 } },
+    // location rows as the sandbox holds them (location group 1 "Main"; each location's own tag is typeId 10)
+    locations: {
+      1: loc(1, 10, 'Stock', 'The default stock location.', 10000, true),
+      3: loc(3, 30, 'Receiving', 'The staging area for receiving.', 10002, true),
+      5: loc(5, 10, 'Shelf B', '', 10010, false),
+      60: { ...loc(60, 60, 'Locked', '', 10020, false), pickable: false },
+      70: { ...loc(70, 10, 'Other Stock', '', 10000, true), locationGroupId: 6, locationGroupName: 'Other' },
+    },
+    moves: [],    // the inventory log's yld rows the pick save wrote
+    consumed: [], // the work order's raw-good tracking the fulfill wrote
     answers: {},
   }
   mut(w)
@@ -81,6 +95,14 @@ export function fakeFishbowl(w = world()) {
         return nums.flatMap((n) => (w.tracking[n] || []).map((id) => ({ partNum: n, partTrackingId: id })))
       }
       if ((m = sql.match(/^SELECT id, name, activeFlag, locationGroupId FROM location WHERE id = (\d+)$/))) return w.locations[m[1]] ? [{ ...w.locations[m[1]] }] : []
+      if ((m = sql.match(/FROM location loc JOIN locationgroup lg .* WHERE loc\.id IN \(([^)]*)\) ORDER BY loc\.id, lt\.id$/s))) {
+        return m[1].split(',').map(Number).filter((id) => w.locations[id]).sort((a, b) => a - b).map((id) => ({ ...w.locations[id] }))
+      }
+      if ((m = sql.match(/FROM inventorylog il WHERE il\.tableId = -1515431424 AND il\.recordId IN \(([^)]*)\)/s))) {
+        const ids = m[1].split(',').map(Number)
+        return w.moves.filter((x) => ids.includes(x.pickItemId)).map((x) => ({ ...x }))
+      }
+      for (const wo of w.wos) if (sql === q.woPostConsumedLots(wo.woId)) return w.consumed.map((x) => ({ ...x }))
       throw new Error(`fake fishbowl: unexpected query ${sql}`)
     },
     async call(method, path, body, timeoutMs) {
@@ -100,12 +122,18 @@ export function fakeFishbowl(w = world()) {
         for (const it of [].concat(body.SavePickRq.Pick.PickItems.PickItem)) {
           const l = w.lines.find((x) => x.pickItemId === it.PickItemID)
           if (it.Status === 40 && l.statusId !== 40) {
+            const t = w.tags.find((x) => x.tagId === it.Tag.TagID)
             l.statusId = 40
             l.lotNumber = it.Tracking.TrackingItem.TrackingValue
             l.srcTagId = it.Tag.TagID
             l.srcTagNum = it.Tag.Num
-            const t = w.tags.find((x) => x.tagId === it.Tag.TagID)
-            if (t) t.qty -= l.qty
+            // as on the sandbox: the line's source becomes the tag's own location, and the move off it is logged (yld)
+            if (t) {
+              l.srcLocationId = t.locationId
+              l.srcLocationName = t.locationName
+              w.moves.push({ id: 253700 + w.moves.length, pickItemId: l.pickItemId, changeQty: l.qty, begLocationId: t.locationId, endLocationId: 3315 })
+              t.qty -= l.qty
+            }
           }
         }
         if (w.lines.every((l) => l.statusId === 40)) pick().statusId = 40
@@ -123,6 +151,7 @@ export function fakeFishbowl(w = world()) {
         fgItem.qtyUsed = produced
         fgItem.qtyScrapped = Number(fg.quantityScrapped)
         for (const l of w.lines) w.woItems.find((i) => i.woItemId === l.woItemId).qtyUsed = l.qty
+        w.consumed = w.lines.map((l) => ({ woItemId: l.woItemId, partNum: l.partNum, lotNumber: l.lotNumber, qty: l.qty }))
         w.tags.push({ tagId: 106000, tagNum: '150000', part: PART, lot: fg.tracking.trackingItems[0].value, qty: produced,
           locationId: fg.destinationLocationId, locationName: 'Receiving', locationGroupId: 1, typeId: 30 })
         if (w.afterFulfill) w.afterFulfill(w)

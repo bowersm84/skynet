@@ -41,7 +41,7 @@ const list = (k, d) => {
 }
 
 export const config = {
-  version: '1.14.0',
+  version: '1.15.0',
   host: os.hostname(),
   fb: {
     host: process.env.FB_HOST || '192.168.1.251',
